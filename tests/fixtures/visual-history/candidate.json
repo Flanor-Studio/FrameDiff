@@ -1,0 +1,8 @@
+{
+  "revision": "candidate-2",
+  "parents": ["release-1"],
+  "branch": "feature",
+  "submission": "candidate-flow-v1",
+  "subjects": [{"op": "rename", "subject": "win", "key": "results", "label": "Results"}],
+  "observations": [{"subject": "game", "file": "game.png", "run": "repeat"}]
+}

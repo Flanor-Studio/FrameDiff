@@ -1,0 +1,66 @@
+# Changelog
+
+All notable changes to FrameDiff will be documented in this file.
+
+The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
+and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
+
+## [0.9.0] - Unreleased
+
+- Add explicit X11 screen, monitor and window targets, standalone Wayland and X11 stills, and provider capability and timing diagnostics.
+- Back up and restore project stores with SQLite reviews and original media. Audit integrity and preview retention before applying it.
+- Measure map, evidence and ingest performance at 100,000 observations and document the Linux qualification matrix.
+
+## [0.8.0]
+
+- Map project-owned event declarations to evidence, author and correct suggestions from recorded walkthroughs, and publish from CI with coverage and review policies.
+- Exchange project packs with checksummed records and optional incremental objects. Preserve immutable decisions and surface concurrent alternatives.
+
+## [0.7.0]
+
+- Query map neighbors, history, changes and approved evidence from the CLI, loopback API or Python.
+- Search keys, aliases and review notes. Request bounded images, native regions, contact sheets or clips with stable original-evidence links.
+
+## [0.6.0]
+
+- Compare revisions, a branch and its merge base, or candidate evidence and a branch's approved reference. See exact and inherited evidence and the unsampled commits between known changes.
+- Inspect native frames side by side, as an overlay or diff, or cropped to a shared marked region. Save justified masks and tolerances and see variation across repeated runs.
+- Align motion using a common event occurrence or labeled manual anchors. Inspect onset, duration, recovery and sampling gaps on both original timelines.
+- Approve, request changes, supersede, or withdraw evidence by branch. Resolve conflicting approvals explicitly and reopen decisions by immutable ID.
+
+## [0.5.0]
+
+- Add an Inspector visual graph, accessible list and revision history with immutable observation and frame links.
+- Browse coverage by branch, release and observed variant. Play marked transition and effect intervals, compare frames and export the filtered diagram.
+- Preserve revision-scoped subject identities, corrections and review decisions in portable records and index them in SQLite.
+- Add native-still and interval marks, optional Wayland ScreenCast recording, legacy capture migration and visual history reindexing.
+
+## [0.2.0] - 2026-11-18
+
+### Added
+- Apache-2.0 licensing for framediff codebase and third-party notices in `NOTICE`.
+- Comprehensive compatibility policy in `COMPATIBILITY.md`.
+- Shared frame indexing and deterministic PTS timeline decoding architecture.
+- Staged capture and ingest publication with atomic completion records.
+- Automated catalog reindexing and capture audit capabilities.
+- Pre-compiled Inspector web assets bundled directly into wheel distribution.
+- Portable headless Chromium verification harness with generated synthetic test fixtures.
+- Multi-platform CI matrix supporting Python 3.10 and 3.15 on Linux, cross-platform file ingest smoke tests on Windows and macOS, and clean installed-wheel verification.
+- Release workflow gating package publication behind owner approval.
+
+### Changed
+- Bumped project version to `0.2.0`.
+- Package source distributions exclude `frontend/node_modules` while wheel distributions bundle Inspector UI assets.
+- Inspector server functions in clean environments without Node.js or development dependencies.
+- Frontend dependency manifest and lockfile synchronized with reproducible clean builds.
+
+### Removed
+- Committed `node_modules` artifacts from repository tracking.
+
+## [0.1.0] - 2026-11-16
+
+### Added
+- Initial implementation of framediff CLI and local Inspector REST API.
+- Adapter protocol for game client capture ingestion.
+- Media frame extraction, image cropping, and pixel comparison utilities.
+- Local SQLite catalog for captures, events, and reviews tracking.

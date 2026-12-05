@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: ["master", "gobs-*"]
+  pull_request:
+    branches: ["master"]
+
+jobs:
+  test-linux:
+    name: Linux ${{ matrix.runner }} Python ${{ matrix.python-version }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: ["ubuntu-24.04", "ubuntu-24.04-arm"]
+        python-version: ["3.10", "3.11", "3.12", "3.13", "3.14", "3.15"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Linux capture and headless test dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg xvfb xauth x11-utils x11-xserver-utils python3-gi gir1.2-gstreamer-1.0 gstreamer1.0-plugins-base
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev,ui]"
+
+      - name: Run pytest test suite
+        run: |
+          pytest -v
+
+  smoke-cross-platform:
+    name: File Ingest Smoke (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-latest, windows-latest]
+        python-version: ["3.10"]
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python ${{ matrix.python-version }}
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Set up FFmpeg
+        uses: FedericoCarboni/setup-ffmpeg@v3
+
+      - name: Install dependencies
+        run: |
+          python -m pip install --upgrade pip
+          python -m pip install ".[dev]"
+
+      - name: Run file-ingest smoke tests
+        run: |
+          pytest -v tests/test_store_and_catalog.py tests/test_adapter.py tests/test_cli.py
+
+  installed-wheel-browser:
+    name: Installed Wheel Browser Test (Chromium Linux)
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python 3.10
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.10"
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+
+      - name: Install FFmpeg
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg
+
+      - name: Build frontend assets
+        run: |
+          cd frontend
+          npm ci
+          npm run build
+
+      - name: Build sdist and wheel
+        run: |
+          python -m pip install --upgrade pip build
+          python -m build
+
+      - name: Verify wheel contains Inspector assets without Node runtime
+        run: |
+          unzip -l dist/*.whl | grep "framediff/ui_dist/index.html"
+          unzip -l dist/*.whl | grep "framediff/ui_dist/assets/"
+
+      - name: Verify sdist excludes frontend/node_modules
+        run: |
+          tar -tzf dist/*.tar.gz > "$RUNNER_TEMP/framediff-sdist-members"
+          if grep -q '/frontend/node_modules/' "$RUNNER_TEMP/framediff-sdist-members"; then
+            exit 1
+          fi
+
+      - name: Install wheel into fresh isolated environment
+        run: |
+          python -m venv fresh_env
+          fresh_env/bin/pip install --upgrade pip
+          wheel=$(find dist -maxdepth 1 -name '*.whl' -print -quit)
+          fresh_env/bin/pip install "${wheel}[ui]"
+
+      - name: Execute browser journey against installed wheel with generated fixtures
+        env:
+          FRAMEDIFF_BIN: fresh_env/bin/framediff
+        run: |
+          node tests/browser_verification.cjs

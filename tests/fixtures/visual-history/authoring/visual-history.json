@@ -1,0 +1,14 @@
+{
+  "schema_version": 1,
+  "subjects": [
+    {"key": "game", "kind": "screen", "label": "Game", "flow": "rewards"},
+    {"key": "victory", "kind": "screen", "label": "Victory", "flow": "rewards"},
+    {"key": "victory.reveal", "kind": "transition", "label": "Reveal reward", "source": "game", "target": "victory", "flow": "rewards"}
+  ],
+  "variant_dimensions": {"renderer": ["fixture"], "locale": ["en"]},
+  "events": [
+    {"event": "finish_pressed", "subject": "victory.reveal", "phase": "start", "action": "claim"},
+    {"event": "victory_ready", "subject": "victory.reveal", "phase": "end", "action": "claim"}
+  ],
+  "policy": {"required": [{"subject": "victory.reveal", "variant": {"locale": "en"}}], "require_review": false, "fail_unmapped": false}
+}

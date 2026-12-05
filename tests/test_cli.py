@@ -1,0 +1,170 @@
+"""End-to-end CLI integration tests for all commands."""
+
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+
+def run_gobs(*args: str, cwd: Path) -> subprocess.CompletedProcess:
+    """Helper to run the CLI command."""
+    cmd = [sys.executable, "-m", "framediff.cli", *args]
+    return subprocess.run(cmd, cwd=str(cwd), capture_output=True, text=True, check=False)
+
+
+def test_cli_doctor(mock_project: Path):
+    res = run_gobs("doctor", cwd=mock_project)
+    assert res.returncode == 0
+    data = json.loads(res.stdout)
+    assert data["ok"] is True
+    assert data["schema_version"] == 1
+    assert data["data"]["ffmpeg"]["ffmpeg_available"] is True
+    assert data["data"]["adapter"]["supported"] is True
+
+
+def test_cli_ingest_and_overview_and_frame(mock_project: Path):
+    recording = mock_project / "recording.mp4"
+
+    # 1. Ingest
+    res_ing = run_gobs("ingest", str(recording), "--scenario", "test_flow", cwd=mock_project)
+    assert res_ing.returncode == 0
+    data_ing = json.loads(res_ing.stdout)
+    assert data_ing["ok"] is True
+    cap_id = data_ing["capture_id"]
+    assert cap_id is not None
+
+    # 2. Overview
+    res_over = run_gobs("overview", cap_id, "--frames", "4", cwd=mock_project)
+    assert res_over.returncode == 0
+    data_over = json.loads(res_over.stdout)
+    assert data_over["ok"] is True
+    assert len(data_over["artifacts"]) == 5  # 1 contact sheet + 4 frames
+    sheet = data_over["artifacts"][0]
+    assert sheet["kind"] == "contact_sheet"
+    assert Path(sheet["path"]).is_file()
+
+    # 3. Frame extraction
+    res_frame = run_gobs("frame", cap_id, "--at-ms", "1000", cwd=mock_project)
+    assert res_frame.returncode == 0
+    data_frame = json.loads(res_frame.stdout)
+    assert data_frame["ok"] is True
+    frame_art = data_frame["artifacts"][0]
+    assert frame_art["kind"] == "image"
+    assert Path(frame_art["path"]).is_file()
+    assert frame_art["width"] == 640
+
+    # 4. Crop
+    res_crop = run_gobs("crop", frame_art["id"], "--rect", "10,10,100,80", cwd=mock_project)
+    assert res_crop.returncode == 0
+    data_crop = json.loads(res_crop.stdout)
+    assert data_crop["ok"] is True
+    crop_art = data_crop["artifacts"][0]
+    assert crop_art["width"] == 100
+    assert crop_art["height"] == 80
+    assert Path(crop_art["path"]).is_file()
+
+    # 5. Clip
+    res_clip = run_gobs("clip", cap_id, "--from-ms", "500", "--to-ms", "1500", cwd=mock_project)
+    assert res_clip.returncode == 0
+    data_clip = json.loads(res_clip.stdout)
+    assert data_clip["ok"] is True
+    clip_art = data_clip["artifacts"][0]
+    assert clip_art["kind"] == "video"
+    assert Path(clip_art["path"]).is_file()
+
+    # 6. Audio
+    res_aud = run_gobs("audio", cap_id, "--from-ms", "500", "--to-ms", "1500", cwd=mock_project)
+    assert res_aud.returncode == 0
+    data_aud = json.loads(res_aud.stdout)
+    assert data_aud["ok"] is True
+    aud_art = data_aud["artifacts"][0]
+    assert aud_art["kind"] == "audio"
+    assert Path(aud_art["path"]).is_file()
+
+
+def test_cli_capture_inspect_compare_assets(mock_project: Path):
+    # 1. Capture via adapter
+    res_cap = run_gobs("capture", "reward_popup", cwd=mock_project)
+    assert res_cap.returncode == 0
+    data_cap = json.loads(res_cap.stdout)
+    assert data_cap["ok"] is True
+    cap1 = data_cap["capture_id"]
+
+    # 2. Inspect object
+    res_insp = run_gobs("inspect", cap1, "--object", "reward_glow", cwd=mock_project)
+    assert res_insp.returncode == 0
+    data_insp = json.loads(res_insp.stdout)
+    assert data_insp["ok"] is True
+    assert data_insp["data"]["details"]["shader"] == "Custom/AdditiveGlow"
+
+    # Unsupported inspect
+    res_unsupp = run_gobs("inspect", cap1, "--object", "unsupported_shader_debug", cwd=mock_project)
+    assert res_unsupp.returncode == 1
+    data_unsupp = json.loads(res_unsupp.stdout)
+    assert data_unsupp["ok"] is False
+
+    # 3. Capture second run for comparison
+    res_cap2 = run_gobs("capture", "reward_popup", cwd=mock_project)
+    assert res_cap2.returncode == 0
+    data_cap2 = json.loads(res_cap2.stdout)
+    cap2 = data_cap2["capture_id"]
+
+    # Compare event-aligned
+    res_cmp = run_gobs("compare", cap1, cap2, "--event", "reward_started", cwd=mock_project)
+    assert res_cmp.returncode == 0
+    data_cmp = json.loads(res_cmp.stdout)
+    assert data_cmp["ok"] is True
+    assert len(data_cmp["artifacts"]) >= 2
+
+    # 4. Assets sync and search
+    res_sync = run_gobs("assets", "sync", cwd=mock_project)
+    assert res_sync.returncode == 0
+    data_sync = json.loads(res_sync.stdout)
+    assert data_sync["data"]["indexed_count"] >= 2
+
+    res_search = run_gobs("assets", "search", "reward glow", cwd=mock_project)
+    assert res_search.returncode == 0
+    data_search = json.loads(res_search.stdout)
+    assert data_search["data"]["count"] >= 1
+    assert data_search["data"]["results"][0]["asset_id"] == "asset_reward_glow_mat"
+
+
+def test_cli_history_verify_unhealthy_exits_nonzero(mock_project: Path):
+    from PIL import Image
+
+    # 1. Apply map declaring subject
+    map_file = mock_project / "map.json"
+    map_file.write_text('{"revision":"main","subjects":[{"key":"test_screen","kind":"screen"}]}')
+    res_apply = run_gobs("history", "apply", str(map_file), cwd=mock_project)
+    assert res_apply.returncode == 0
+
+    # 2. Create a subject observation
+    img = mock_project / "frame.png"
+    Image.new("RGB", (10, 10), "red").save(img)
+    res_obs = run_gobs("observe", "test_screen", "--file", str(img), "--rev", "main", cwd=mock_project)
+    assert res_obs.returncode == 0
+    obs_data = json.loads(res_obs.stdout)
+    assert obs_data["ok"] is True
+
+    # 2. Verify starts healthy
+    res_ver = run_gobs("history", "verify", cwd=mock_project)
+    assert res_ver.returncode == 0
+    ver_data = json.loads(res_ver.stdout)
+    assert ver_data["ok"] is True
+    assert ver_data["data"]["healthy"] is True
+
+    # 3. Remove a referenced original blob in the history store
+    objects_dir = mock_project / ".game-observer" / "history" / "objects"
+    blobs = list(objects_dir.glob("*"))
+    assert len(blobs) >= 1
+    removed_sha = blobs[0].name
+    blobs[0].chmod(0o644)
+    blobs[0].unlink()
+
+    # 4. Verify now reports unhealthy, exits nonzero (1), and sets ok: false while preserving diagnostic data
+    res_unhealthy = run_gobs("history", "verify", cwd=mock_project)
+    assert res_unhealthy.returncode == 1
+    unhealthy_data = json.loads(res_unhealthy.stdout)
+    assert unhealthy_data["ok"] is False
+    assert unhealthy_data["data"]["healthy"] is False
+    assert removed_sha in unhealthy_data["data"]["history"]["missing_or_corrupt_objects"]

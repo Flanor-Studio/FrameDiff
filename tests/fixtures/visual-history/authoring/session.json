@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "revision": "walkthrough-1",
+  "branch": "main",
+  "clips": [
+    {"file": "../game.png", "subject": "game", "run": "walkthrough", "variant": {"renderer": "fixture", "locale": "en"}},
+    {"file": "../flow.mp4", "run": "walkthrough", "variant": {"renderer": "fixture", "locale": "en"}, "events": "../events.jsonl", "clock": "video_relative"}
+  ]
+}

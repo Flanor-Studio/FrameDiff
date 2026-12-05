@@ -1,0 +1,18 @@
+{
+  "revision": "release-1",
+  "release": "v1",
+  "branch": "main",
+  "submission": "reference-flow-v1",
+  "subjects": [
+    {"key": "game", "kind": "screen", "label": "Gameplay", "flow": "Victory"},
+    {"key": "win", "kind": "screen", "label": "Victory", "flow": "Victory"},
+    {"key": "finish", "kind": "transition", "label": "Finish level", "source": "game", "target": "win", "flow": "Victory"},
+    {"key": "glow", "kind": "effect", "label": "Reward glow", "inside": ["game"], "flow": "Victory"}
+  ],
+  "observations": [
+    {"subject": "game", "file": "game.png", "run": "walkthrough"},
+    {"subject": "win", "file": "flow.mp4", "at_ms": 700, "run": "walkthrough"},
+    {"subject": "finish", "file": "flow.mp4", "at_ms": 400, "end_ms": 700, "event": "finish_pressed", "occurrence": 0, "run": "walkthrough"},
+    {"subject": "glow", "file": "flow.mp4", "at_ms": 200, "end_ms": 400, "region": [24,16,16,16], "run": "walkthrough"}
+  ]
+}

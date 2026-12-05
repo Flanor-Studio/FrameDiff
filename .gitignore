@@ -1,0 +1,16 @@
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+.game-observer/
+node_modules/
+frontend/node_modules/
+
+.env
+.env.*
+!.env.example
+/docs/system_overview.html
