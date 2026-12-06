@@ -355,7 +355,7 @@ class HistoryClient:
     def review_items(self, *, branch, rev=None, variant=None, text=None, record=None, observation=None,
                      limit=DEFAULT_ITEMS, cursor=None):
         """Page exact observations at a branch revision before loading comparison media."""
-        from .history_compare import _scope
+        from .history_compare import review_scope
         from .history_ci import submission
         from .history_annotations import active_mute, recurrence
         from .history_review import BranchView, observation_review
@@ -405,13 +405,11 @@ class HistoryClient:
                                          (project, approved["observation"])).fetchone()
                     if saved:
                         baseline = json.loads(saved[0])
-                gate_matches = bool(baseline and _scope(obs) == _scope(baseline)
-                                    and obs["visual_digest"] == baseline["visual_digest"])
                 raw = "missing_reference"
                 if reference["status"] == "conflict":
                     raw = "reference_conflict"
                 elif baseline:
-                    if _scope(obs) != _scope(baseline) or any(obs.get(k) != baseline.get(k) for k in ("event", "occurrence")):
+                    if review_scope(obs) != review_scope(baseline):
                         raw = "incompatible"
                     else:
                         raw = "unchanged" if obs["visual_digest"] == baseline["visual_digest"] else "changed"
@@ -423,7 +421,7 @@ class HistoryClient:
                     baseline=compact_observation(pid, baseline["revision"], baseline["subject"], baseline) if baseline else None,
                     baseline_decision=approved["id"] if approved else None, fingerprint=fingerprint,
                     approval_gate="satisfied" if state["status"] == "approved" or (
-                        state["status"] == "pending" and gate_matches) else "pending",
+                        state["status"] == "pending" and raw == "unchanged") else "pending",
                     mute=active_mute(conn, project, fingerprint) if fingerprint else None, **state)))
             return dict(schema_version=1, project_id=pid, branch=branch, revision=revision, record=record, **page.pack(items))
 

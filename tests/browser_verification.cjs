@@ -608,6 +608,14 @@ async function verifyVisualHistory(page, projectDir, framediff, screenshotsDir) 
   await page.screenshot(path.join(screenshotsDir, '07_desktop_review.png'));
   console.log('[Browser Verification] Review reopened a pinned pair and displayed native diff regions.');
 
+  const repeat = cli('observe', 'game', '--rev', feature.observation.revision, '--run', 'review-repeat',
+    '--file', path.join(__dirname, 'fixtures', 'visual-history', 'game.png')).observations[0];
+  const featureApproval = cli('history', 'approved', 'feature', 'game', '--variant', feature.observation.variant_key);
+  cli('history', 'review', 'feature', feature.observation.revision, 'request_changes', repeat,
+    '--reviewer', 'Feature reviewer', '--reason', 'Recheck the evidence', '--expected', featureApproval.reference.id);
+  await page.eval("location.hash = '#/review?branch=feature'");
+  await page.until(`new URLSearchParams(location.hash.split('?')[1]).get('obs') === ${JSON.stringify(repeat)}`);
+  await page.until("document.querySelector('.review-info')?.textContent.includes('request changes')");
 
   function submitMotion(revision, parent, firstBright, subjects = []) {
     const video = path.join(projectDir, revision + '.mp4');

@@ -30,13 +30,12 @@ def annotations(history, observation):
 
 
 def recurrence(conn, project, rev, subject, baseline, candidate):
-    from .history_compare import _scope
+    from .history_compare import _scope, review_scope
     from .history_media import digest
     from .history_pixels import pixel_policy
 
-    if (candidate.get("end_ms") is not None or _scope(baseline) != _scope(candidate) or
-            baseline["visual_digest"] == candidate["visual_digest"] or
-            any(baseline.get(key) != candidate.get(key) for key in ("event", "occurrence"))):
+    if (candidate.get("end_ms") is not None or review_scope(baseline) != review_scope(candidate) or
+            baseline["visual_digest"] == candidate["visual_digest"]):
         return None
     policy = pixel_policy(conn, project, rev, subject, candidate["variant_key"])
     # shortcut: matches exact observed frame pairs, widen only after testing moving backgrounds.

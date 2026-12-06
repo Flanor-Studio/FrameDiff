@@ -7,7 +7,7 @@ import subprocess
 
 from .history import lookup, record_heads
 from .history_authoring import load_events, map_events
-from .history_compare import _scope, compare_revisions
+from .history_compare import compare_revisions, review_scope
 from .history_media import digest, variant_key
 from .history_guard import publication_lease
 from .history_models import Mark, Submission
@@ -104,7 +104,7 @@ def summarize(history, receipt, context, policy, inbox, *, full=False):
                 previous = conn.execute("SELECT data FROM vh_observations WHERE project=? AND id=?",
                                         (history.project, ref["observation"])).fetchone()
                 prior = json.loads(previous[0]) if previous else None
-                if not prior or _scope(prior) != _scope(obs):
+                if not prior or review_scope(prior) != review_scope(obs):
                     state = "needs_reference"
                 else:
                     state = "unchanged" if prior["visual_digest"] == obs["visual_digest"] else "visual_change"

@@ -245,6 +245,24 @@ def test_review_items_page_pins_exact_observations_and_submission(history):
         reader.review_items(branch="main", limit=1, record=receipt["record"], cursor=page["next_cursor"])
 
 
+def test_identical_pixels_at_a_different_event_occurrence_need_review(history):
+    from framediff.history_authoring import Policy
+    from framediff.history_ci import summarize
+    from framediff.history_reader import HistoryClient
+
+    before = observe(history, "a", event="entered", occurrence=0)
+    change(history, "main", "a", before)
+    receipt = publish(history, "b", parents=["a"], branch="main", observations=[
+        dict(subject="game", file="game.png", event="entered", occurrence=1),
+    ])
+    item, = HistoryClient.from_history(history).review_items(branch="main")["items"]
+    assert item["comparison"] == "incompatible"
+    assert item["approval_gate"] == "pending"
+    result = summarize(history, receipt, {"branch": "main"}, Policy(require_review=True), [])
+    assert result["pending_review"] == 1
+    assert result["status"] == "policy_failed"
+
+
 def test_portable_annotations_keep_location_and_deduplicate(history, tmp_path):
     from framediff.history_annotations import annotations
     from framediff.history_pack import export_pack, import_pack

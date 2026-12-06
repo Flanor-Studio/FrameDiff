@@ -11,6 +11,7 @@ import logging
 import os
 from pathlib import Path
 import socket
+from subprocess import CalledProcessError
 import sys
 from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
@@ -505,6 +506,7 @@ def create_parser() -> argparse.ArgumentParser:
 
     from framediff.history_cli import add_parsers
     add_parsers(subparsers)
+    subparsers.add_parser("update", help="Install the latest stable FrameDiff release")
 
     # framediff ui [--project PATH] [--port PORT] [--no-open]
     p_ui = subparsers.add_parser("ui", help="Start the local browser Inspector")
@@ -607,7 +609,15 @@ def main(argv: Optional[List[str]] = None) -> None:
     setup_logging(args.verbose)
 
     try:
-        if args.command == "history" and args.action == "restore":
+        if args.command == "update":
+            from framediff.update import update
+
+            try:
+                result = update()
+            except (OSError, ValueError, CalledProcessError) as exc:
+                print_response(CommandResponse(ok=False, error=str(exc)), exit_code=1)
+            print_response(CommandResponse(data=result))
+        elif args.command == "history" and args.action == "restore":
             from framediff.history_maintenance import restore_project
 
             print_response(CommandResponse(data=restore_project(args.archive, args.destination)))

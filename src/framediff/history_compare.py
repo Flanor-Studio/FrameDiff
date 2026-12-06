@@ -63,6 +63,10 @@ def _scope(obs):
     return (media["width"], media["height"], obs["variant_key"], obs.get("region"), "end_ms" in obs)
 
 
+def review_scope(obs):
+    return _scope(obs), obs.get("event"), obs.get("occurrence")
+
+
 def _first_changes(conn, project, project_id, subject, revisions, head, baseline):
     """Return earliest changed samples under DAG ancestry, preserving incomparable branch results."""
     base = baseline["revision"]

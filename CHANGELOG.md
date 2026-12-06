@@ -5,6 +5,14 @@ All notable changes to FrameDiff will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.2.0] - 2026-12-06
+
+- Add `framediff update` to install the latest stable GitHub release.
+- Add an Inspector review workspace with a branch-scoped queue, comparison tools, subject history, and evidence notes.
+- Highlight changed regions in visual comparisons and share links to individual observations.
+- Combine checksummed CI recording shards, evaluate partial coverage, and export reports that can be reevaluated after review.
+- Require review when identical frames belong to different events or occurrences, and keep unresolved decisions in review navigation.
+
 ## [0.1.0] - 2026-12-06
 
 - Add `framediff diff` and **Visual map → Visual diff** to compare stored pages and frames with their previous recorded versions.

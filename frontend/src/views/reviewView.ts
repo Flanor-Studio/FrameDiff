@@ -118,7 +118,7 @@ export async function renderReviewView(parent: HTMLElement, scope: URLSearchPara
     if (muted) queue.append(anchor(showMuted ? "Hide muted" : `Show muted (${muted} on this page)`,
       reviewHref(query, {showMuted:showMuted ? null : "1", obs:scope.get("obs"), baseObs:scope.get("baseObs")})));
     let selected = visible.find(item => item.observation.id === scope.get("obs")) ??
-      (!scope.has("obs") ? visible.find(item => item.comparison !== "unchanged" && item.status !== "approved") ?? visible[0] : undefined);
+      (!scope.has("obs") ? visible.find(item => item.approval_gate === "pending") ?? visible[0] : undefined);
     const itemLink = (item: Item) => reviewHref(query, {obs:item.observation.id, baseObs:item.baseline?.id ?? "none",
       decision:null, showMuted:showMuted ? "1" : null});
     for (const item of visible) {
@@ -170,7 +170,7 @@ export async function renderReviewView(parent: HTMLElement, scope: URLSearchPara
     const next = visible[position+1];
     if (position > 0 && prev) navigation.append(anchor("Previous", itemLink(prev)));
     if (position >= 0 && next) navigation.append(anchor("Next", itemLink(next)));
-    const unresolved = visible.slice(position+1).find(item => item.comparison !== "unchanged" && item.status !== "approved");
+    const unresolved = visible.slice(position+1).find(item => item.approval_gate === "pending");
     if (unresolved && unresolved !== next) navigation.append(anchor("Next to review", itemLink(unresolved)));
     stage.append(navigation);
 
