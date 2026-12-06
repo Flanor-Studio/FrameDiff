@@ -620,7 +620,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             try:
                 result = run(args, config, store, catalog)
                 action = getattr(args, "action", None)
-                if action == "ci":
+                if action in ("ci", "ci-evaluate"):
                     exit_code = result.get("exit_code", 0)
                 elif action == "verify" and not result.get("healthy", True):
                     exit_code = 1

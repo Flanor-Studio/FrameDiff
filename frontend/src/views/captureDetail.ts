@@ -128,13 +128,13 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         <!-- Top Metadata Header -->
         <div style="display: flex; justify-content: space-between; align-items: flex-start; margin-bottom: 16px; flex-wrap: wrap; gap: 12px;">
           <div>
-            <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 4px;">
+            <div class="capture-location">
               <a href="#/captures" class="btn btn-sm" style="color: var(--text-muted);">&larr; Captures</a>
-              <h1 style="font-size: 18px; font-weight: 700; font-family: var(--font-mono);">${identifier(captureId)}</h1>
-              <span class="badge badge-neutral" dir="auto" style="font-weight: 600;">${html(manifest.scenario || "default")}</span>
+              <h1 dir="auto">${html(manifest.scenario || "Capture")}</h1>
               ${reviewBadge(reviews[0]?.decision ?? "unreviewed")}
             </div>
             <div style="color: var(--text-muted); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap;">
+              ${identifier(captureId)}
               <span><strong>Build:</strong> ${manifest.build ? identifier(manifest.build) : "unknown"}</span>
               <span><strong>Seed:</strong> ${manifest.seed ?? "none"}</span>
               <span><strong>Resolution:</strong> ${manifest.resolution ? `${manifest.resolution[0]}x${manifest.resolution[1]}` : "unknown"}</span>

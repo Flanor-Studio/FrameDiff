@@ -87,8 +87,10 @@ export async function reviewQueue(root: HTMLElement, scope: URLSearchParams, pro
   void load();
 }
 
-export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, project: Project, subject: Subject,
-                                  observation?: Observation) {
+export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, project: Project,
+                                  subject: Pick<Subject, "id" | "history">, observation?: Observation,
+                                  saved?: (decision: Decision) => void, refresh?: () => void,
+                                  observedReference?: string | null) {
   const names = branches(project);
   if (!names.length) return;
   const revision = scope.get("rev")!;
@@ -120,6 +122,15 @@ export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, pro
       pair:null, crop:null, compare:null, decision:null})));
     return;
   }
+  if (observedReference !== undefined && observedReference !== (state.reference?.id ?? null)) {
+    panel.append(element("p", "The reference changed while opening this review."));
+    if (refresh) {
+      const reload = element("button", "Refresh reference", "btn btn-sm");
+      reload.onclick = refresh;
+      panel.append(reload);
+    }
+    return;
+  }
   const candidate = observation?.variant_key === variant && subject.history.some(o => o.id === observation.id) ? observation : null;
   const targets = new Map<string, string>();
   if (candidate) targets.set(candidate.id, `Selected evidence from ${candidate.revision} · ${candidate.id}`);
@@ -144,6 +155,11 @@ export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, pro
   reason.required = true;
   reason.placeholder = "Reason for decision";
   reason.setAttribute("aria-label", "Decision reason");
+  const draftKey = `review-draft:${project.id}:${branch}:${candidate?.id ?? revision}`;
+  const draft = JSON.parse(sessionStorage.getItem(draftKey) ?? "{}");
+  reviewer.value = draft.reviewer ?? "";
+  reason.value = draft.reason ?? "";
+  form.oninput = () => sessionStorage.setItem(draftKey, JSON.stringify({reviewer:reviewer.value, reason:reason.value}));
   const submit = element("button", "Save decision", "btn btn-sm");
   const result = element("output");
   form.append(select("Review action", actions, action, value => { action = value; }),
@@ -155,10 +171,28 @@ export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, pro
       const params = new URLSearchParams({project:project.id, rev:revision, branch});
       const d = await write<Decision>("review?" + params, {action, observation:target, subject:subject.id,
         reviewer:reviewer.value.trim(), reason:reason.value.trim(), expected:state.expected});
+      sessionStorage.removeItem(draftKey);
+      if (saved) {
+        saved(d);
+        return;
+      }
       const href = decisionLink(scope, d);
       if (location.hash === href) location.reload();
       else location.hash = href;
-    } catch (error) { result.textContent = String(error); submit.disabled = false; }
+    } catch (error) {
+      result.textContent = String(error);
+      submit.disabled = false;
+      if (result.textContent.startsWith("Error: Approved evidence changed.")) {
+        const reload = element("button", "Refresh reference", "btn btn-sm");
+        reload.type = "button";
+        reload.onclick = () => {
+          sessionStorage.setItem(draftKey, JSON.stringify({reviewer:reviewer.value, reason:reason.value}));
+          if (refresh) refresh();
+          else location.reload();
+        };
+        form.append(reload);
+      }
+    }
   };
   panel.append(form);
 }

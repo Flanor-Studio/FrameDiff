@@ -10,6 +10,7 @@ import tempfile
 from uuid import uuid4
 
 from .contracts import CAPTURE_BUNDLE_VERSION
+from .history_annotations import index_annotation, prepare_annotation
 from .history_guard import publication_lease
 from .history_media import OriginalMedia, digest, packed, publish_file, sync_dir
 from .history_models import Submission
@@ -186,7 +187,7 @@ def record_heads(conn, project):
 
 
 def validate_record(rec):
-    if not isinstance(rec, dict) or rec.get("schema_version") not in (1, 2, 3, 4, 5) or "_imported" in rec:
+    if not isinstance(rec, dict) or rec.get("schema_version") not in (1, 2, 3, 4, 5, 6) or "_imported" in rec:
         raise ValueError("Unsupported history record")
     if type(rec.get("sequence")) is not int or rec["sequence"] < 1:
         raise ValueError("Invalid record sequence")
@@ -324,6 +325,8 @@ class VisualHistory:
                 ) SELECT b.id FROM chain JOIN vh_records r ON r.id=chain.id
                 JOIN vh_branch_reviews b ON b.sequence=r.sequence""", (packed(parents),))}
             index_review(conn, rec, allowed)
+        if rec.get("annotation"):
+            index_annotation(conn, rec)
         conn.executemany("INSERT INTO vh_record_edges VALUES (?,?)", ((rec["id"], parent) for parent in parents))
         conn.execute("INSERT INTO vh_records VALUES (?,?,?,?,?)",
                      (rec["id"], rec["sequence"], p, rec["submission"], rec["fingerprint"]))
@@ -380,7 +383,7 @@ class VisualHistory:
     def _rebuild(self, conn):
         head = conn.execute("SELECT coalesce(max(sequence),0) FROM vh_records").fetchone()[0]
         for table in ("record_edges", "records", "projects", "revisions", "refs", "links", "subjects", "observations",
-                      "decisions", "assignments", "unavailable", "branch_reviews", "review_scopes", "pixel_policies"):
+                      "decisions", "assignments", "unavailable", "branch_reviews", "review_scopes", "pixel_policies", "annotations"):
             conn.execute(f"DELETE FROM vh_{table}")
         result = self._recover(conn)
         if result["records"] < head:
@@ -458,7 +461,7 @@ class VisualHistory:
             if change["source_revision"] is None:
                 change.pop("source_revision")
         # Keep the fingerprint for submissions accepted before correction records existed.
-        for key in ("corrections", "policies", "review", "inbox"):
+        for key in ("corrections", "policies", "review", "inbox", "annotation"):
             if not inputs[key]:
                 inputs.pop(key)
         fingerprint = digest([inputs, [m["media"]["sha256"] for m in prepared]])
@@ -503,7 +506,8 @@ class VisualHistory:
     def receipt(rec):
         return dict(record=rec["id"], project=rec["project_id"], revision=rec["revision"],
                     subjects=[s["id"] for s in rec["subjects"]], observations=[o["id"] for o in rec["observations"]],
-                    **({"review": rec["review"]} if rec.get("review") else {}))
+                    **({"review": rec["review"]} if rec.get("review") else {}),
+                    **({"annotation": rec["annotation"]} if rec.get("annotation") else {}))
 
     def _prepare_record(self, conn, sub, prepared, fingerprint):
         p, rev = self.project, sub.revision
@@ -517,7 +521,12 @@ class VisualHistory:
                     (kind == "release" and refs[name]["rev"] != rev))):
                 raise ValueError(f"Conflicting {kind} reference {name}")
         created = now()
-        review = None
+        review = annotation = None
+        if sub.annotation:
+            if any((sub.branch, sub.release, sub.parents, sub.map_parent, sub.build, sub.subjects, sub.observations,
+                    sub.corrections, sub.policies, sub.decisions, sub.inbox, sub.review)):
+                raise ValueError("Publish an evidence annotation separately from other changes")
+            annotation = prepare_annotation(conn, p, rev, sub.annotation, created)
         if sub.review:
             if not sub.branch or any((sub.release, sub.parents, sub.map_parent, sub.build, sub.subjects,
                                       sub.observations, sub.corrections, sub.policies, sub.decisions, sub.inbox)):
@@ -590,6 +599,8 @@ class VisualHistory:
             schema_version = 4
         if sub.inbox or any("provenance" in o for o in prepared):
             schema_version = 5
+        if annotation:
+            schema_version = 6
         return dict(schema_version=schema_version, id=new_id("record"), sequence=sequence, project=p,
                     project_id=project[0] if project else new_id("project"), revision=rev,
                     record_parents=parents_of_record, created_at=created, new_revision=new_revision,
@@ -597,6 +608,7 @@ class VisualHistory:
                     observations=prepared, decisions=decisions, corrections=corrections,
                     **({"review": review} if review else {}), **({"policies": policies} if policies else {}),
                     **({"inbox": sub.inbox} if sub.inbox else {}),
+                    **({"annotation": annotation} if annotation else {}),
                     submission=sub.submission, fingerprint=fingerprint)
 
     def observation(self, observation_id):

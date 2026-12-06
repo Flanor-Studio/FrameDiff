@@ -170,7 +170,7 @@ def _cached_previews(cache):
     previews = {}
     for path in cache.iterdir():
         if not path.is_symlink() and path.is_file() and re.fullmatch(
-                r"[0-9a-f]{64}(?:_[a-zA-Z0-9._-]+)?\.(?:png|jpg|webp|json|mp4)", path.name):
+                r"(?:pixels-)?[0-9a-f]{64}(?:_[a-zA-Z0-9._-]+)?\.(?:png|jpg|webp|json|mp4)", path.name):
             previews[path] = path.stat().st_size
     query = cache / "query"
     if query.is_dir() and not query.is_symlink():

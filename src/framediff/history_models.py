@@ -4,6 +4,7 @@ from typing import Any, Literal
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from .history_annotations import AnnotationChange
 from .history_pixel_models import PixelPolicy
 
 
@@ -96,4 +97,5 @@ class Submission(Input):
     corrections: list[AssignmentCorrection] = Field(default_factory=list)
     policies: list[PixelPolicy] = Field(default_factory=list)
     review: ReviewChange | None = None
+    annotation: AnnotationChange | None = None
     inbox: list[dict[str, Any]] = Field(default_factory=list)

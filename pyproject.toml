@@ -36,4 +36,8 @@ packages = ["src/framediff"]
 exclude = [
     "/frontend/node_modules",
     "/.venv",
+    "/docs/local",
+    "/docs/framediff-redesign-plan.md",
+    "/docs/ui-redesign-references.md",
+    "/docs/logo-options",
 ]

@@ -15,7 +15,7 @@ def backup_before_history(path: Path) -> None:
         source.execute("BEGIN")
         if source.execute("SELECT 1 FROM sqlite_master WHERE name='vh_records'").fetchone():
             version = source.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-            if version >= 7:
+            if version >= 8:
                 return
             suffix = f".pre-v{version + 1}"
         else:
@@ -127,3 +127,12 @@ def migrate_history_queries(conn: sqlite3.Connection) -> None:
 def migrate_history_event_index(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX IF NOT EXISTS vh_observations_by_event ON vh_observations(project, subject, json_extract(data, '$.event'))")
     conn.execute("INSERT INTO schema_version(version) VALUES (7)")
+
+def migrate_history_annotations(conn: sqlite3.Connection) -> None:
+    conn.execute("""CREATE TABLE IF NOT EXISTS vh_annotations (
+        id TEXT PRIMARY KEY, project TEXT NOT NULL, observation TEXT NOT NULL,
+        sequence INTEGER NOT NULL, data TEXT NOT NULL)""")
+    conn.execute("CREATE INDEX IF NOT EXISTS vh_annotations_by_observation ON vh_annotations(project,observation,sequence)")
+    conn.execute("""CREATE INDEX IF NOT EXISTS vh_annotations_by_recurrence
+        ON vh_annotations(project,json_extract(data,'$.fingerprint'))""")
+    conn.execute("INSERT INTO schema_version(version) VALUES (8)")

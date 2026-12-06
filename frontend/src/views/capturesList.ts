@@ -16,8 +16,7 @@ export function renderCapturesList(container: HTMLElement) {
     <div class="container">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px;">
         <div>
-          <h1 style="font-size: 20px; font-weight: 700; margin-bottom: 4px;">Capture Bundles</h1>
-          <p style="color: var(--text-muted); font-size: 13px;">Historical game session evidence, media, and derivations.</p>
+          <h1>Captures</h1>
         </div>
         <div style="display: flex; gap: 10px; align-items: center;">
           <button id="refresh-btn" class="btn" title="Scan disk for newly completed captures">
@@ -134,8 +133,11 @@ export function renderCapturesList(container: HTMLElement) {
 
         return `
           <tr>
+            <td><div class="capture-row-identity">
+              ${c.thumbnail_artifact_id ? `<img class="capture-thumb" src="${api.getMediaUrl(c.thumbnail_artifact_id)}" alt="" loading="lazy">` : ""}
+              <a href="#/captures/${encodeURIComponent(c.capture_id)}" dir="auto">${html(c.scenario || "Unspecified scenario")}</a>
+            </div></td>
             <td>${identifier(c.capture_id, "#/captures/" + encodeURIComponent(c.capture_id))}</td>
-            <td dir="auto"><span class="badge badge-neutral" dir="auto">${html(c.scenario || "unspecified")}</span></td>
             <td class="compact-cell" title="${html(new Date(c.created_at).toLocaleString())}">${relativeDate(c.created_at)}</td>
             <td class="compact-cell">${resStr} · ${durStr}</td>
             <td>${c.build ? identifier(c.build) : "unknown"}</td>
@@ -156,8 +158,8 @@ export function renderCapturesList(container: HTMLElement) {
         <table class="data-table captures-table">
           <thead>
             <tr>
-              <th>Capture ID</th>
               <th>Scenario</th>
+              <th>Capture ID</th>
               <th>Date</th>
               <th>Format</th>
               <th>Build</th>

@@ -6,6 +6,7 @@ import { renderCompareView } from "./views/compareView";
 import { renderReplayView } from "./views/replayView";
 import { renderActivityView } from "./views/activityView";
 
+import { renderReviewView } from "./views/reviewView";
 import { renderMapView } from "./views/mapView";
 
 const appDiv = document.getElementById("app") as HTMLElement;
@@ -28,7 +29,6 @@ async function init() {
             <circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>
           </svg>
           <span>FrameDiff</span>
-          <span class="brand-badge">inspector</span>
         </a>
         ${
           projectInfo
@@ -40,7 +40,8 @@ async function init() {
         }
       </div>
 
-      <nav class="nav-links">
+      <nav class="nav-links" aria-label="Inspector">
+        <a href="#/review" class="nav-link" id="nav-review">Review</a>
         <a href="#/captures" class="nav-link" id="nav-captures">Captures</a>
         <a href="#/map" class="nav-link" id="nav-map">Visual map</a>
         <a href="#/replay" class="nav-link" id="nav-replay">Replay</a>
@@ -80,21 +81,17 @@ async function init() {
     const [pathPart, queryPart] = hash.slice(1).split("?");
     const params = new URLSearchParams(queryPart || "");
 
-    // Update active nav link
-    document.querySelectorAll(".nav-link").forEach((link) => link.classList.remove("active"));
-    if (pathPart === "/map") {
-      document.getElementById("nav-map")?.classList.add("active");
-    } else if (pathPart === "/replay") {
-      document.getElementById("nav-replay")?.classList.add("active");
-    } else if (pathPart.startsWith("/compare")) {
-      document.getElementById("nav-compare")?.classList.add("active");
-    } else if (pathPart.startsWith("/activity")) {
-      document.getElementById("nav-activity")?.classList.add("active");
-    } else {
-      document.getElementById("nav-captures")?.classList.add("active");
-    }
+    const destination = pathPart.split("/")[1] || "captures";
+    document.querySelectorAll(".nav-link").forEach(link => {
+      const active = link.id === "nav-" + destination;
+      link.classList.toggle("active", active);
+      if (active) link.setAttribute("aria-current", "page");
+      else link.removeAttribute("aria-current");
+    });
 
-    if (pathPart === "/map") {
+    if (pathPart === "/review") {
+      renderReviewView(mainContent, params);
+    } else if (pathPart === "/map") {
       renderMapView(mainContent, params);
     } else if (pathPart === "/replay") {
       renderReplayView(mainContent, params);

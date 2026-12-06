@@ -1,4 +1,4 @@
-/* Measure the filtered map's first usable link after entering its URL. */
+/* Measure when the filtered map and Review queue become usable. */
 const {spawn} = require("node:child_process");
 const fs = require("node:fs");
 const os = require("node:os");
@@ -36,7 +36,25 @@ async function main() {
       warm.push(result);
     }
     warm.sort((a, b) => a - b);
-    console.log(JSON.stringify({browser: await page.eval("navigator.userAgent"), first_ms: cold,
+    const review = [];
+    for (let iteration = 0; iteration < 10; iteration++) {
+      review.push(await page.eval(`new Promise(resolve => {
+        const started = performance.now();
+        const subject = "screen-000${iteration}";
+        const observer = new MutationObserver(() => {
+          const link = document.querySelector(".review-list .review-item");
+          if (link?.textContent.includes(subject)) {
+            observer.disconnect();
+            requestAnimationFrame(() => resolve(performance.now() - started));
+          }
+        });
+        observer.observe(document.body, {childList: true, subtree: true});
+        location.hash = "/review?branch=main&text=" + subject;
+      })`));
+    }
+    review.sort((a, b) => a - b);
+    console.log(JSON.stringify({review_p50_ms: review[4], review_p95_ms: review[9], review_samples: review.length,
+      browser: await page.eval("navigator.userAgent"), first_ms: cold,
       warm_p50_ms: warm[4], warm_p95_ms: warm[9], warm_samples: warm.length}));
     page.ws.close();
   } finally {

@@ -4,6 +4,7 @@ from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, Response
 
 from .history import VisualHistory
+from .history_annotations import AnnotationChange, annotations
 from .history_models import AssignmentCorrection, SubjectChange, Submission
 from .history_motion import compare_motion
 from .history_pixel_models import PixelPolicy
@@ -69,6 +70,14 @@ def history_router(store, catalog, default_project):
                      format=format, observation=observation, event=event, frame=frame, offset_ms=offset_ms,
                      max_bytes=max_bytes, max_size=max_size, items=items)
 
+    @router.get("/query/review-items")
+    def query_review_items(branch: str, project: str | None = None, rev: str | None = None,
+                           variant: str | None = None, text: str | None = None,
+                           record: str | None = None, observation: str | None = None,
+                           limit: int = DEFAULT_ITEMS, cursor: str | None = None):
+        return query(project, "review_items", branch=branch, rev=rev, variant=variant, text=text,
+                     record=record, observation=observation, limit=limit, cursor=cursor)
+
     @router.get("/artifacts/{artifact_id}")
     def get_query_artifact(artifact_id: str, project: str | None = None):
         try:
@@ -117,10 +126,11 @@ def history_router(store, catalog, default_project):
     @router.get("/compare")
     def compare(subject: str, head: str, project: str | None = None, base: str | None = None,
                 mode: str = "pair", variant: str | None = None, branch: str | None = None,
-                crop: bool = False, head_observation: str | None = None):
+                crop: bool = False, head_observation: str | None = None, base_observation: str | None = None, regions: bool = False):
         try:
             return compare_with_pixels(service(project), subject, head, base=base, mode=mode,
-                                       variant=variant, branch=branch, crop=crop, head_observation=head_observation)
+                                       variant=variant, branch=branch, crop=crop, head_observation=head_observation,
+                                       base_observation=base_observation, regions=regions)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -189,6 +199,25 @@ def history_router(store, catalog, default_project):
             return service(project).observation(observation_id)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    @router.get("/annotations")
+    def notes(observation: str, project: str | None = None):
+        try:
+            return annotations(service(project), observation)
+        except ValueError as exc:
+            raise HTTPException(404, str(exc)) from exc
+
+    @router.post("/annotations")
+    def add_note(change: AnnotationChange, request_id: str, project: str | None = None):
+        if not 1 <= len(request_id) <= 120:
+            raise HTTPException(400, "Invalid annotation request ID")
+        try:
+            history = service(project)
+            rev = history.observation(change.observation)["revision"]
+            return history.apply(Submission(revision=rev, annotation=change, submission="annotation:" + request_id),
+                                 store.base_dir)["annotation"]
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
 
     @router.get("/observations/{observation_id}/media")
     def media(observation_id: str, project: str | None = None, frame: int | None = None, crop: bool = False):

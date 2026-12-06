@@ -1,3 +1,4 @@
+import { mediaViewport } from "./mediaViewport";
 import { api, Artifact } from "../api";
 
 export function comparisonMedia(
@@ -50,6 +51,8 @@ export function comparisonMedia(
     </section>
   `;
 
+  const stillStage = root.querySelector<HTMLElement>("#cmp-panel-still .compare-stage");
+  if (stillStage) mediaViewport(stillStage, [...stillStage.querySelectorAll("img")]);
   const tabs = [...root.querySelectorAll<HTMLButtonElement>("[data-mode]")].filter(tab => !tab.disabled);
   let initDiff = false;
   function activate(key: string) {
