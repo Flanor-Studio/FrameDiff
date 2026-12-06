@@ -106,7 +106,7 @@ def test_quick_still_without_a_clip(project, window, kind):
     receipt = call(project, "record", "--provider", "x11", "--rev", "r", "--target", kind, "--still", "menu",
                    *selector[kind])
     assert len(receipt["observations"]) == 1
-    assert not list((project / ".game-observer" / "captures").iterdir())
+    assert not list((project / ".framediff" / "captures").iterdir())
     result = call(project, "history", "show", "menu", "--rev", "r")
     assert result["observation"]["variant"]["viewport"] == ([81, 73] if kind == "window" else [320, 240])
 
@@ -137,7 +137,7 @@ def test_window_session(project, window, action):
             if proc.poll() is None:
                 proc.kill()
     receipt = json.loads(stdout)
-    captures = project / ".game-observer" / "captures"
+    captures = project / ".framediff" / "captures"
     if action == "stop":
         assert receipt["ok"], (receipt, stderr)
         assert len(receipt["data"]["observations"]) == 2
@@ -152,7 +152,7 @@ def test_window_session(project, window, action):
     else:
         assert not receipt["ok"] and receipt["error"]
         assert not list(captures.iterdir())
-    assert not list((project / ".game-observer" / "staging").glob("*"))
+    assert not list((project / ".framediff" / "staging").glob("*"))
 
 def test_encoder_file_size_limit_aborts_publication(project, window, monkeypatch, tmp_path):
     # Limit only the child encoder so the history catalog can record normally.
@@ -175,8 +175,8 @@ def test_encoder_file_size_limit_aborts_publication(project, window, monkeypatch
             if proc.poll() is None:
                 proc.kill()
     assert not json.loads(stdout)["ok"]
-    assert not list((project / ".game-observer" / "captures").iterdir())
-    assert not list((project / ".game-observer" / "staging").iterdir())
+    assert not list((project / ".framediff" / "captures").iterdir())
+    assert not list((project / ".framediff" / "staging").iterdir())
 
 
 def test_x11_authorization_denial_returns_before_recording(xserver, monkeypatch, tmp_path):
@@ -192,4 +192,4 @@ def test_real_window_requires_an_explicit_nonzero_id(project, window):
     for selector in ([], ["--window-id", "0"], ["--window-id", "invalid"]):
         result = subprocess.run(cmd + selector, capture_output=True, text=True, timeout=10)
         assert result.returncode and "--window-id" in json.loads(result.stdout)["error"]
-    assert not list((project / ".game-observer" / "captures").iterdir())
+    assert not list((project / ".framediff" / "captures").iterdir())

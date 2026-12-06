@@ -1,3 +1,4 @@
+import { identifier } from "../ui";
 import { ApiError, getReplay } from "../api";
 import { renderHistoryView } from "./historyView";
 import { anchor, button, element } from "./historyUi";
@@ -33,7 +34,11 @@ export async function renderMapView(parent: HTMLElement, params: URLSearchParams
       if (!root.isConnected) return;
       const graph = recordedRoutes(replay);
       content.replaceChildren(graph);
-      if (replay.build) content.prepend(element("p", `Recorded build ${replay.build}`, "recorded-build"));
+      if (replay.build) {
+        const build = element("p", "", "recorded-build");
+        build.innerHTML = "Recorded build " + identifier(replay.build);
+        content.prepend(build);
+      }
     } catch (error) {
       if (!root.isConnected) return;
       if (error instanceof ApiError && error.status === 404) {

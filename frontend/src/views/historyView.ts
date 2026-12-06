@@ -1,3 +1,5 @@
+import { getReplay } from "../api";
+import { identifier } from "../ui";
 import { anchor, button, element, image, mediaUrl, read, readable, select, svgElement, url, write } from "./historyUi";
 import type { Observation, Params, Project, Subject } from "./historyUi";
 import { reviewPanel, reviewQueue } from "./historyReviewView";
@@ -118,26 +120,63 @@ function exportDiagram(groups: Map<string, Subject[]>, all: Subject[], params: U
 
 function inbox(params: URLSearchParams) {
   const panel = element("details", "", "history-group");
-  panel.append(element("summary", "Unassigned recordings"));
+  const summary = element("summary", "Unassigned recordings");
+  panel.append(summary);
+  const query = new URLSearchParams();
+  if (params.has("project")) query.set("project", params.get("project")!);
+  const rows = read<{capture_id: string; scenario: string | null}[]>("inbox?" + query);
+  void rows.then(items => {
+    summary.append(" ", element("span", String(items.length), "badge badge-neutral"));
+  }, error => {
+    if (panel.children.length === 1) panel.append(element("p", String(error), "notice-box danger"));
+  });
   panel.ontoggle = async () => {
     if (!panel.open || panel.children.length > 1) return;
+    panel.ontoggle = null;
+    const status = element("p", "Loading recordings…");
+    panel.append(status);
     try {
-      const query = new URLSearchParams();
-      if (params.has("project")) query.set("project", params.get("project")!);
-      const rows = await read<{capture_id: string; scenario: string | null}[]>("inbox?" + query);
-      if (!rows.length) {
-        panel.append(element("p", "All indexed recordings have an assignment."));
+      const items = await rows;
+      if (!items.length) {
+        status.textContent = "All indexed recordings have an assignment.";
         return;
       }
-      const items = element("ul", "", "subject-list");
-      for (const row of rows) {
-        const item = element("li");
-        item.append(anchor(row.scenario || row.capture_id, "#/captures/" + encodeURIComponent(row.capture_id)));
-        if (row.scenario) item.append(element("span", row.capture_id));
-        items.append(item);
+      const groups = new Map<string, typeof items>();
+      for (const item of items) {
+        const key = item.scenario || "Unspecified";
+        if (!groups.has(key)) groups.set(key, []);
+        groups.get(key)!.push(item);
       }
-      panel.append(items);
-    } catch (error) { panel.append(element("p", String(error), "notice-box danger")); }
+      const links = new Map<string, string>();
+      const recordingRows: {row: HTMLLIElement; id: string}[] = [];
+      for (const [scenario, captures] of [...groups].sort(([a], [b]) => a.localeCompare(b))) {
+        const group = element("details", "", "recording-group");
+        const heading = element("summary", scenario);
+        heading.append(" ", element("span", String(captures.length), "badge badge-neutral"));
+        const list = element("ul", "", "subject-list");
+        for (const {capture_id} of captures) {
+          const row = element("li");
+          row.innerHTML = identifier(capture_id, "#/captures/" + encodeURIComponent(capture_id));
+          recordingRows.push({row, id: capture_id});
+          list.append(row);
+        }
+        group.append(heading, list);
+        panel.append(group);
+      }
+      status.remove();
+      const replay = await getReplay().catch(() => null);
+      for (const view of Object.values(replay?.views ?? {})) {
+        const id = view.capture_id ?? view.capture_link.split("?")[0].split("/").pop();
+        if (id && !links.has(id)) links.set(id, view.link);
+      }
+      for (const {row, id} of recordingRows) {
+        const link = links.get(id);
+        if (link) row.append(anchor("Replay", link));
+      }
+    } catch (error) {
+      status.textContent = String(error);
+      status.className = "notice-box danger";
+    }
   };
   return panel;
 }
@@ -146,7 +185,9 @@ export async function renderHistoryView(root: HTMLElement, params: URLSearchPara
   try {
     const projects = await read<Project[]>("projects");
     if (!projects.length) {
-      root.append(element("p", "No mapped subjects yet. Import a map with framediff history apply."), inbox(params));
+      const empty = element("p");
+      empty.innerHTML = "No mapped subjects yet. Import a map with " + identifier("framediff history apply") + ".";
+      root.append(empty, inbox(params));
       return;
     }
     const requestedProject = params.get("project");

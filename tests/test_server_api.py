@@ -180,6 +180,8 @@ def test_captures_listing_and_detail(mock_ui_env):
     assert data["total"] == 1
     assert data["captures"][0]["capture_id"] == "cap_test_100"
     assert data["captures"][0]["scenario"] == "test_scene"
+    assert data["captures"][0]["review_status"] == "unreviewed"
+    assert data["scenarios"] == ["test_scene"]
 
     # Get capture detail
     res_detail = client.get("/api/v1/captures/cap_test_100", headers={"Host": "127.0.0.1:8484"})
@@ -274,8 +276,13 @@ def test_reviews_persistence_and_revision_history(mock_ui_env):
     rev1 = res.json()["review"]
     assert rev1["decision"] == "needs_work"
     assert len(rev1["revisions"]) == 1
+    rejected = client.get("/api/v1/captures?review_status=needs_work", headers=headers).json()
+    assert rejected["total"] == 1
+    assert rejected["captures"][0]["review_status"] == "needs_work"
 
-    # 2. Update review (second revision)
+    # 2. Update a review after another reviewer records a separate verdict.
+    second = dict(rev_payload, review_id="rev_second_reviewer", reviewer="second reviewer")
+    assert client.post("/api/v1/reviews", headers=headers, json=second).status_code == 200
     rev_payload["decision"] = "accepted"
     rev_payload["observations"] = "Fixed shader and verified correct reflection."
     res2 = client.post("/api/v1/reviews", headers=headers, json=rev_payload)
@@ -290,3 +297,14 @@ def test_reviews_persistence_and_revision_history(mock_ui_env):
     get_res = client.get("/api/v1/reviews/rev_cap_test_100", headers={"Host": "127.0.0.1:8484"})
     assert get_res.status_code == 200
     assert get_res.json()["review"]["decision"] == "accepted"
+
+    # A review on a different target type cannot change the capture verdict.
+    other = dict(rev_payload, review_id="rev_artifact", target_type="artifact", decision="needs_work")
+    assert client.post("/api/v1/reviews", headers=headers, json=other).status_code == 200
+    accepted = client.get("/api/v1/captures?review_status=accepted", headers=headers).json()
+    assert accepted["total"] == 1
+    assert accepted["captures"][0]["review_status"] == "accepted"
+    for status in ("needs_work", "unreviewed"):
+        filtered = client.get(f"/api/v1/captures?review_status={status}", headers=headers).json()
+        assert filtered["total"] == 0
+        assert filtered["scenarios"] == ["test_scene"]

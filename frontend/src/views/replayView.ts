@@ -1,6 +1,9 @@
+import { identifier } from "../ui";
 import { api, getReplay, recaptureView } from "../api";
 import type { ReplayAction } from "../api";
 import { anchor, button, element } from "./historyUi";
+
+let showHotspots = false;
 
 export async function renderReplayView(container: HTMLElement, params: URLSearchParams) {
   const replayHash = window.location.hash;
@@ -15,7 +18,11 @@ export async function renderReplayView(container: HTMLElement, params: URLSearch
     const replay = await getReplay();
     if (!page.isConnected) return;
     status.textContent = "";
-    if (replay.build) status.before(element("p", `Recorded build ${replay.build}`, "recorded-build"));
+    if (replay.build) {
+      const build = element("p", "", "recorded-build");
+      build.innerHTML = "Recorded build " + identifier(replay.build);
+      status.before(build);
+    }
     const key = params.get("view") || replay.start;
     const view = Object.prototype.hasOwnProperty.call(replay.views, key) ? replay.views[key] : undefined;
 
@@ -38,6 +45,18 @@ export async function renderReplayView(container: HTMLElement, params: URLSearch
       const query = search.value.trim().toLowerCase();
       for (const { row, text } of views) row.hidden = !text.includes(query);
     };
+    directory.onkeydown = event => {
+      if (event.key !== "ArrowUp" && event.key !== "ArrowDown") return;
+      const target = event.target as HTMLElement;
+      if (target !== search && !links.contains(target)) return;
+      const visible = [...links.querySelectorAll<HTMLAnchorElement>("li:not([hidden]) a")];
+      if (!visible.length) return;
+      event.preventDefault();
+      const current = visible.indexOf(target as HTMLAnchorElement);
+      const start = event.key === "ArrowDown" ? 0 : visible.length - 1;
+      const next = current === -1 ? start : Math.max(0, Math.min(visible.length - 1, current + (event.key === "ArrowDown" ? 1 : -1)));
+      visible[next].focus();
+    };
     const recordings = element("details");
     recordings.append(element("summary", "Full recordings"));
     for (const run of replay.journeys) recordings.append(anchor(run.key.replaceAll("-", " "), run.link));
@@ -51,7 +70,36 @@ export async function renderReplayView(container: HTMLElement, params: URLSearch
       return;
     }
 
+    const breadcrumb = element("nav", "", "replay-breadcrumb");
+    breadcrumb.setAttribute("aria-label", "Replay path");
+    // The shortest recorded path also works for direct links to this view.
+    const queue = [replay.start];
+    const parent = new Map<string, string | null>([[replay.start, null]]);
+    for (const source of queue) {
+      if (source === key) break;
+      for (const action of replay.views[source].actions) {
+        if (!parent.has(action.target)) {
+          parent.set(action.target, source);
+          queue.push(action.target);
+        }
+      }
+    }
+    const path = [key];
+    for (let previous = parent.get(key); previous; previous = parent.get(previous)) path.unshift(previous);
+    for (const entry of path) {
+      if (entry === key) {
+        const current = element("span", view.label);
+        current.setAttribute("aria-current", "page");
+        breadcrumb.append(current);
+      } else {
+        const separator = element("span", "›");
+        separator.setAttribute("aria-hidden", "true");
+        breadcrumb.append(anchor(replay.views[entry].label, replay.views[entry].link), separator);
+      }
+    }
+
     const stage = element("div", "", "replay-stage");
+    stage.classList.toggle("show-hotspots", showHotspots);
     const [width, height] = view.size;
     stage.style.aspectRatio = `${width} / ${height}`;
     const poster = element("img");
@@ -83,7 +131,19 @@ export async function renderReplayView(container: HTMLElement, params: URLSearch
       }
     });
     evidence.append(anchor("Open source capture", view.capture_link), capture, captureStatus);
-    player.append(element("h2", view.label), stage, controls, evidence);
+    const header = element("div", "", "replay-stage-header");
+    const toggle = element("label", "", "hotspot-toggle");
+    const checkbox = element("input");
+    checkbox.type = "checkbox";
+    checkbox.checked = showHotspots;
+    checkbox.onchange = () => {
+      showHotspots = checkbox.checked;
+      stage.classList.toggle("show-hotspots", showHotspots);
+    };
+    toggle.append(checkbox, "Show Hotspots");
+    header.append(breadcrumb);
+    if (view.actions.some(action => action.rect)) header.append(toggle);
+    player.append(header, stage, controls, evidence);
 
     let activeClip: HTMLVideoElement | undefined;
     const play = (action: ReplayAction) => {
@@ -116,6 +176,7 @@ export async function renderReplayView(container: HTMLElement, params: URLSearch
         status.textContent = "Playback failed. You can still open the recorded destination.";
       };
       video.onerror = showError;
+      toggle.hidden = true;
       stage.replaceChildren(video);
       controls.replaceChildren(continueLink);
       video.focus({ preventScroll: true });
@@ -138,7 +199,7 @@ export async function renderReplayView(container: HTMLElement, params: URLSearch
       const [x, y, w, h] = action.rect;
       const hotspot = button("", playAction);
       hotspot.className = "replay-hotspot";
-      hotspot.tabIndex = -1;
+      hotspot.dir = "auto";
       hotspot.setAttribute("aria-label", action.label);
       hotspot.title = action.label;
       Object.assign(hotspot.style, {

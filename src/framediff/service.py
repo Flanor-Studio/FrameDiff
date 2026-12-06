@@ -82,16 +82,23 @@ def list_captures_service(
     sort_desc: bool = True,
     limit: int = 50,
     offset: int = 0,
+    review_status: Optional[str] = None,
 ) -> Dict[str, Any]:
     """List captures with metadata, filters, pagination, and sync from disk."""
     sync_captures_from_disk(store, catalog)
     all_raw = catalog.list_captures()
+    decisions = catalog.capture_review_decisions()
+    scenarios = sorted({row["scenario"] for row in all_raw if row["scenario"]})
 
     captures: List[Dict[str, Any]] = []
     for raw in all_raw:
         cap_id = raw["capture_id"]
         manifest = catalog.get_capture(cap_id)
         if not manifest:
+            continue
+
+        decision = decisions.get(cap_id, "unreviewed")
+        if review_status and review_status != decision:
             continue
 
         # Check filters
@@ -136,6 +143,7 @@ def list_captures_service(
             "resolution": resolution,
             "duration_ms": duration_ms,
             "status": status,
+            "review_status": decision,
             "events_count": len(events),
             "derived_count": derived_count,
             "thumbnail_artifact_id": thumbnail_id,
@@ -158,6 +166,7 @@ def list_captures_service(
         "offset": offset,
         "limit": limit,
         "captures": paginated,
+        "scenarios": scenarios,
     }
 
 

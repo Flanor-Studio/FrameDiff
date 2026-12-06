@@ -1,3 +1,4 @@
+import { html, identifier, reviewBadge, reviewLabels } from "../ui";
 import { api, CaptureSummary } from "../api";
 
 export function renderCapturesList(container: HTMLElement) {
@@ -9,7 +10,7 @@ export function renderCapturesList(container: HTMLElement) {
   let selectedScenario = "";
   let sortBy = "created_at";
   let sortDesc = true;
-  let pollInterval: number | null = null;
+  let requestId = 0;
 
   container.innerHTML = `
     <div class="container">
@@ -30,8 +31,12 @@ export function renderCapturesList(container: HTMLElement) {
       <div class="card" style="margin-bottom: 20px; padding: 12px;">
         <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
           <input type="text" id="search-input" placeholder="Search capture ID, scenario, build..." style="flex: 1 1 240px;" />
-          <select id="scenario-filter" style="flex: 0 1 180px;">
+          <select id="scenario-filter" aria-label="Scenario" style="flex: 0 1 180px;">
             <option value="">All Scenarios</option>
+          </select>
+          <select id="review-filter" aria-label="Review status">
+            <option value="">All Review Statuses</option>
+            ${Object.entries(reviewLabels).map(([value, label]) => `<option value="${value}">${label}</option>`).join("")}
           </select>
           <select id="sort-filter" style="flex: 0 1 160px;">
             <option value="created_at:desc">Newest First</option>
@@ -54,14 +59,17 @@ export function renderCapturesList(container: HTMLElement) {
   const refreshBtn = container.querySelector("#refresh-btn") as HTMLButtonElement;
   const searchInput = container.querySelector("#search-input") as HTMLInputElement;
   const scenarioFilter = container.querySelector("#scenario-filter") as HTMLSelectElement;
+  const reviewFilter = container.querySelector<HTMLSelectElement>("#review-filter")!;
   const sortFilter = container.querySelector("#sort-filter") as HTMLSelectElement;
   const contentDiv = container.querySelector("#captures-content") as HTMLElement;
   const paginationDiv = container.querySelector("#pagination-controls") as HTMLElement;
 
-  async function loadData() {
+  async function loadData(): Promise<void> {
+    const id = ++requestId;
     try {
       const res = await api.listCaptures({
         scenario: selectedScenario || undefined,
+        review_status: reviewFilter.value || undefined,
         query: query.trim() || undefined,
         sort_by: sortBy,
         sort_desc: sortDesc,
@@ -69,28 +77,26 @@ export function renderCapturesList(container: HTMLElement) {
         offset: page * pageSize,
       });
 
+      if (id !== requestId || !contentDiv.isConnected) return;
       captures = res.captures;
       total = res.total;
-
-      // Populate scenarios filter if empty
-      if (scenarioFilter.options.length <= 1) {
-        const scenarios = new Set<string>();
-        captures.forEach((c) => {
-          if (c.scenario) scenarios.add(c.scenario);
-        });
-        scenarios.forEach((s) => {
-          const opt = document.createElement("option");
-          opt.value = s;
-          opt.textContent = s;
-          scenarioFilter.appendChild(opt);
-        });
+      if (!captures.length && total && page) {
+        page = Math.ceil(total / pageSize) - 1;
+        return loadData();
       }
-
+      scenarioFilter.replaceChildren(new Option("All Scenarios", ""),
+        ...res.scenarios.map(scenario => {
+          const option = new Option(scenario, scenario);
+          option.dir = "auto";
+          return option;
+        }));
+      scenarioFilter.value = selectedScenario;
       renderList();
     } catch (err: any) {
+      if (id !== requestId || !contentDiv.isConnected) return;
       contentDiv.innerHTML = `
         <div class="notice-box" style="background: var(--danger-bg); color: var(--danger); border-color: var(--danger);">
-          Error loading captures: ${err.message}
+          Error loading captures: ${html(err.message)}
         </div>
       `;
     }
@@ -120,7 +126,7 @@ export function renderCapturesList(container: HTMLElement) {
     let rowsHtml = captures
       .map((c) => {
         const durStr = c.duration_ms ? `${(c.duration_ms / 1000).toFixed(1)}s` : "unknown dur";
-        const resStr = c.resolution ? `${c.resolution[0]}x${c.resolution[1]}` : "unknown res";
+        const resStr = c.resolution ? `${c.resolution[0]}×${c.resolution[1]}` : "unknown res";
         const statusBadge =
           c.status === "completed"
             ? '<span class="badge badge-success">Completed</span>'
@@ -128,31 +134,14 @@ export function renderCapturesList(container: HTMLElement) {
 
         return `
           <tr>
-            <td>
-              <a href="#/captures/${encodeURIComponent(c.capture_id)}" style="font-weight: 600; text-decoration: none; color: var(--primary); font-family: var(--font-mono);">
-                ${c.capture_id}
-              </a>
-            </td>
-            <td>
-              <span class="badge badge-neutral" style="font-weight: 600;">${c.scenario || "unspecified"}</span>
-            </td>
-            <td style="color: var(--text-muted); font-size: 12px;">
-              ${new Date(c.created_at).toLocaleString()}
-            </td>
-            <td>
-              <span class="badge badge-neutral">${resStr}</span>
-              <span class="badge badge-neutral">${durStr}</span>
-            </td>
-            <td style="font-family: var(--font-mono); font-size: 12px; color: var(--text-muted);">
-              ${c.build || "unknown"}
-            </td>
-            <td>
-              ${statusBadge}
-            </td>
-            <td style="font-size: 12px; color: var(--text-muted);">
-              <span>${c.events_count} events</span> &middot;
-              <span>${c.derived_count} derived</span>
-            </td>
+            <td>${identifier(c.capture_id, "#/captures/" + encodeURIComponent(c.capture_id))}</td>
+            <td dir="auto"><span class="badge badge-neutral" dir="auto">${html(c.scenario || "unspecified")}</span></td>
+            <td class="compact-cell" title="${html(new Date(c.created_at).toLocaleString())}">${relativeDate(c.created_at)}</td>
+            <td class="compact-cell">${resStr} · ${durStr}</td>
+            <td>${c.build ? identifier(c.build) : "unknown"}</td>
+            <td>${statusBadge}</td>
+            <td>${reviewBadge(c.review_status ?? "unreviewed")}</td>
+            <td class="compact-cell">${c.events_count} events · ${c.derived_count} derived</td>
             <td style="text-align: right; white-space: nowrap;">
               <a href="#/captures/${encodeURIComponent(c.capture_id)}" class="btn btn-sm btn-primary">Inspect</a>
               <a href="#/compare?before=${encodeURIComponent(c.capture_id)}" class="btn btn-sm">Compare</a>
@@ -164,7 +153,7 @@ export function renderCapturesList(container: HTMLElement) {
 
     contentDiv.innerHTML = `
       <div class="data-table-wrap">
-        <table class="data-table">
+        <table class="data-table captures-table">
           <thead>
             <tr>
               <th>Capture ID</th>
@@ -173,6 +162,7 @@ export function renderCapturesList(container: HTMLElement) {
               <th>Format</th>
               <th>Build</th>
               <th>Status</th>
+              <th>Review</th>
               <th>Evidence</th>
               <th style="text-align: right;">Action</th>
             </tr>
@@ -231,6 +221,11 @@ export function renderCapturesList(container: HTMLElement) {
     loadData();
   });
 
+  reviewFilter.addEventListener("change", () => {
+    page = 0;
+    loadData();
+  });
+
   sortFilter.addEventListener("change", () => {
     const [sb, sd] = sortFilter.value.split(":");
     sortBy = sb;
@@ -243,16 +238,29 @@ export function renderCapturesList(container: HTMLElement) {
   loadData();
 
   // Background polling every 5 seconds to discover new captures
-  pollInterval = window.setInterval(() => {
-    loadData();
+  const pollInterval = window.setInterval(() => {
+    if (!contentDiv.contains(document.activeElement)) loadData();
   }, 5000);
 
   // Cleanup on navigation away
   const observer = new MutationObserver(() => {
-    if (!document.contains(container) && pollInterval !== null) {
+    if (!contentDiv.isConnected) {
       clearInterval(pollInterval);
       observer.disconnect();
     }
   });
   observer.observe(document.body, { childList: true, subtree: true });
+}
+
+const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });
+
+function relativeDate(timestamp: string) {
+  const date = new Date(timestamp);
+  const seconds = (date.getTime() - Date.now()) / 1000;
+  if (!Number.isFinite(seconds)) return "Unknown";
+  if (Math.abs(seconds) < 60) return relativeTime.format(0, "second");
+  if (Math.abs(seconds) < 3600) return relativeTime.format(Math.trunc(seconds / 60), "minute");
+  if (Math.abs(seconds) < 86400) return relativeTime.format(Math.trunc(seconds / 3600), "hour");
+  if (Math.abs(seconds) < 604800) return relativeTime.format(Math.trunc(seconds / 86400), "day");
+  return html(date.toLocaleDateString());
 }

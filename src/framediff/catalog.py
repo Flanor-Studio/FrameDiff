@@ -989,6 +989,25 @@ class Catalog:
                 revisions=revisions,
             )
 
+    # Revisions record save order when multiple reviews share a timestamp.
+    _REVIEW_ORDER = """
+        updated_at DESC,
+        (SELECT MAX(revision_id) FROM review_revisions WHERE review_id = reviews.id) DESC,
+        id DESC
+    """
+
+    def capture_review_decisions(self) -> Dict[str, str]:
+        """Return the latest verdict per capture without loading review histories."""
+        with self._get_connection() as conn:
+            rows = conn.execute(f"""
+                SELECT target_id, decision FROM reviews WHERE target_type = 'capture'
+                ORDER BY {self._REVIEW_ORDER}
+            """)
+            decisions: Dict[str, str] = {}
+            for row in rows:
+                decisions.setdefault(row["target_id"], row["decision"])
+            return decisions
+
     def list_reviews(
         self,
         target_type: Optional[str] = None,
@@ -998,22 +1017,22 @@ class Catalog:
         with self._get_connection() as conn:
             if target_type and target_id:
                 rows = conn.execute(
-                    "SELECT id FROM reviews WHERE target_type = ? AND target_id = ? ORDER BY updated_at DESC",
+                    f"SELECT id FROM reviews WHERE target_type = ? AND target_id = ? ORDER BY {self._REVIEW_ORDER}",
                     (target_type, target_id),
                 ).fetchall()
             elif target_type:
                 rows = conn.execute(
-                    "SELECT id FROM reviews WHERE target_type = ? ORDER BY updated_at DESC",
+                    f"SELECT id FROM reviews WHERE target_type = ? ORDER BY {self._REVIEW_ORDER}",
                     (target_type,),
                 ).fetchall()
             elif target_id:
                 rows = conn.execute(
-                    "SELECT id FROM reviews WHERE target_id = ? ORDER BY updated_at DESC",
+                    f"SELECT id FROM reviews WHERE target_id = ? ORDER BY {self._REVIEW_ORDER}",
                     (target_id,),
                 ).fetchall()
             else:
                 rows = conn.execute(
-                    "SELECT id FROM reviews ORDER BY updated_at DESC"
+                    f"SELECT id FROM reviews ORDER BY {self._REVIEW_ORDER}"
                 ).fetchall()
 
             reviews: List[ReviewRecord] = []

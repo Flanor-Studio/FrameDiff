@@ -1,3 +1,4 @@
+import { html, installCopyControls } from "./ui";
 import { getSession } from "./api";
 import { renderCapturesList } from "./views/capturesList";
 import { renderCaptureDetail } from "./views/captureDetail";
@@ -33,7 +34,7 @@ async function init() {
           projectInfo
             ? `<div class="project-context">
                 <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.69-.9L9.6 3.9A2 2 0 0 0 8 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2Z"/></svg>
-                <span>${projectInfo.project_id}</span>
+                <span>${html(projectInfo.project_id)}</span>
               </div>`
             : ""
         }
@@ -58,6 +59,8 @@ async function init() {
     <main id="main-content"></main>
   `;
 
+  installCopyControls(appDiv);
+
   const copyLinkBtn = document.getElementById("copy-link-btn") as HTMLButtonElement;
   copyLinkBtn.onclick = () => {
     navigator.clipboard.writeText(window.location.href);
@@ -71,7 +74,8 @@ async function init() {
   };
 
   function handleRoute() {
-    const mainContent = document.getElementById("main-content") as HTMLElement;
+    const mainContent = document.createElement("div");
+    document.getElementById("main-content")!.replaceChildren(mainContent);
     const hash = window.location.hash || "#/captures";
     const [pathPart, queryPart] = hash.slice(1).split("?");
     const params = new URLSearchParams(queryPart || "");

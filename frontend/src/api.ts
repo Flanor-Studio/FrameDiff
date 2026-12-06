@@ -23,6 +23,7 @@ export interface CaptureSummary {
   resolution: [number, number] | null;
   duration_ms: number | null;
   status: string;
+  review_status: ReviewRecord["decision"] | "unreviewed";
   events_count: number;
   derived_count: number;
   thumbnail_artifact_id: string | null;
@@ -184,6 +185,7 @@ export const api = {
 
   async listCaptures(params: {
     scenario?: string;
+    review_status?: string;
     query?: string;
     sort_by?: string;
     sort_desc?: boolean;
@@ -194,9 +196,11 @@ export const api = {
     limit: number;
     offset: number;
     captures: CaptureSummary[];
+    scenarios: string[];
   }> {
     const qs = new URLSearchParams();
     if (params.scenario) qs.set("scenario", params.scenario);
+    if (params.review_status) qs.set("review_status", params.review_status);
     if (params.query) qs.set("query", params.query);
     if (params.sort_by) qs.set("sort_by", params.sort_by);
     if (params.sort_desc !== undefined) qs.set("sort_desc", String(params.sort_desc));
@@ -339,6 +343,7 @@ interface ReplayView {
   label: string;
   screen: string;
   phase?: string | null;
+  capture_id?: string;
   capture_link: string;
   poster: string;
   size: [number, number];

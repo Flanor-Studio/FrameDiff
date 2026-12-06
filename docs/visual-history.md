@@ -105,6 +105,6 @@ Select a window in the system picker. In the recorder's terminal, enter `mark se
 
 ## Migrate and recover
 
-`framediff history migrate` validates and indexes existing capture directories in place. Unassigned captures are visible from the map and listed with partial or unreadable inputs in `.game-observer/history/migration-report.json`. Mark a valid capture by its existing ID.
+`framediff history migrate` validates and indexes existing capture directories in place. Unassigned captures are visible from the map and listed with partial or unreadable inputs in `.framediff/history/migration-report.json`. Mark a valid capture by its existing ID.
 
 The catalog upgrade saves a SQLite snapshot as `catalog.db.pre-history` next to the index. Upgrading an early visual-history catalog saves a `catalog.db.pre-v4` snapshot. The upgrade from 0.5.0 saves `catalog.db.pre-v5`. The upgrade from 0.6.0 saves `catalog.db.pre-v6`. Keep a current copy of the database for capture-level review and operation history. Keep the capture directories, `history/records`, and `history/objects` for original evidence, map changes, pixel policies and branch decisions. `framediff reindex` rebuilds the indexes and reports missing or corrupt history objects. Derived previews can be regenerated.

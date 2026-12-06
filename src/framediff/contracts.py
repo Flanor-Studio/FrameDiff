@@ -12,6 +12,7 @@ from pydantic import BaseModel, Field
 SCHEMA_VERSION = 1
 CAPTURE_BUNDLE_VERSION = 2
 DERIVATION_VERSION = 1
+DEFAULT_ARTIFACT_DIR = ".framediff"
 
 
 class FrameIdentity(BaseModel):
@@ -132,7 +133,7 @@ class ProjectConfig(BaseModel):
     schema_version: int = SCHEMA_VERSION
     project_id: str = "default"
     adapter_command: Optional[List[str]] = None
-    artifact_dir: str = ".game-observer"
+    artifact_dir: str = DEFAULT_ARTIFACT_DIR
     asset_roots: List[str] = Field(default_factory=list)
     scenario_dir: Optional[str] = None
 

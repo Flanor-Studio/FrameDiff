@@ -10,6 +10,7 @@ import sqlite3
 import tempfile
 
 from .catalog import Catalog
+from .contracts import DEFAULT_ARTIFACT_DIR
 from .history import VisualHistory
 from .history_archive import safe_name, staged_archive, write_archive
 from .history_guard import publication_lease
@@ -107,11 +108,11 @@ def restore_project(archive, destination):
         cfg_file = next((project_stage / n for n in CONFIG_FILENAMES if (project_stage / n).is_file()),
                         project_stage / "observer.json")
         config = json.loads(cfg_file.read_bytes()) if cfg_file.exists() else {"project_id": manifest["project"]}
-        artifact_dir = config.get("artifact_dir", ".game-observer")
+        artifact_dir = config.get("artifact_dir", DEFAULT_ARTIFACT_DIR)
         try:
             safe_name(artifact_dir)
         except ValueError:
-            artifact_dir = ".game-observer"
+            artifact_dir = DEFAULT_ARTIFACT_DIR
         config.update(artifact_dir=artifact_dir)
         cfg_file.write_text(json.dumps(config, indent=2) + "\n", encoding="utf-8")
         store_path = project_stage / artifact_dir

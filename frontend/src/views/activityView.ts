@@ -1,3 +1,4 @@
+import { html, identifier, jsonDetails, shortId } from "../ui";
 import { api, OperationRecord } from "../api";
 
 export function renderActivityView(container: HTMLElement) {
@@ -63,7 +64,7 @@ export function renderActivityView(container: HTMLElement) {
       operations = res.operations || [];
       render();
     } catch (err: any) {
-      contentDiv.innerHTML = `<div class="notice-box danger">Failed loading operations: ${err.message}</div>`;
+      contentDiv.innerHTML = `<div class="notice-box danger">Failed loading operations: ${html(err.message)}</div>`;
     }
   }
 
@@ -100,25 +101,22 @@ export function renderActivityView(container: HTMLElement) {
         const durStr = op.duration_ms !== null && op.duration_ms !== undefined ? `${op.duration_ms}ms` : "-";
 
         return `
-          <tr style="cursor: pointer;" data-op-row-id="${op.id}">
-            <td style="font-family: var(--font-mono); font-size: 11px; color: var(--primary); font-weight: 600;">
-              ${op.id}
-            </td>
-            <td>
-              <span style="font-weight: 600; font-size: 12px;">${op.name}</span>
+          <tr data-op-row-id="${html(op.id)}">
+            <td>${identifier(op.id)}</td>
+            <td dir="auto">
+              <button type="button" class="btn btn-sm" data-expand-op aria-expanded="${isExpanded}">${html(op.name)}</button>
+              <span class="activity-summary" dir="auto" title="${html(parameterSummary(op))}">${html(parameterSummary(op))}</span>
             </td>
             <td>${callerBadge}</td>
             <td>
               ${
                 op.capture_id
-                  ? `<a href="#/captures/${encodeURIComponent(op.capture_id)}" style="font-family: var(--font-mono); font-size: 11px; color: var(--primary);">
-                      ${op.capture_id}
-                    </a>`
+                  ? identifier(op.capture_id, "#/captures/" + encodeURIComponent(op.capture_id))
                   : '<span style="color: var(--text-muted);">-</span>'
               }
             </td>
             <td>${statusBadge}</td>
-            <td style="font-size: 11px; color: var(--text-muted);">${op.stage || "-"}</td>
+            <td style="font-size: 11px; color: var(--text-muted);">${html(op.stage || "-")}</td>
             <td style="font-family: var(--font-mono); font-size: 11px;">${durStr}</td>
             <td style="font-size: 11px; color: var(--text-muted); white-space: nowrap;">
               ${new Date(op.started_at).toLocaleTimeString()}
@@ -130,21 +128,15 @@ export function renderActivityView(container: HTMLElement) {
             <tr style="background-color: var(--bg-surface-alt);">
               <td colspan="8" style="padding: 14px;">
                 <div style="display: flex; flex-direction: column; gap: 8px;">
-                  <div style="display: flex; gap: 16px; flex-wrap: wrap;">
-                    <div style="flex: 1 1 300px;">
-                      <div style="font-weight: 600; font-size: 11px; margin-bottom: 4px; color: var(--text-muted);">INPUT PARAMETERS:</div>
-                      <pre class="code-block">${JSON.stringify(op.inputs, null, 2)}</pre>
-                    </div>
-                    <div style="flex: 1 1 300px;">
-                      <div style="font-weight: 600; font-size: 11px; margin-bottom: 4px; color: var(--text-muted);">OUTPUT RESULTS:</div>
-                      <pre class="code-block">${JSON.stringify(op.outputs, null, 2)}</pre>
-                    </div>
+                  <div class="activity-payloads">
+                    ${jsonDetails("Input parameters", op.inputs)}
+                    ${jsonDetails("Output results", op.outputs)}
                   </div>
                   ${
                     op.error
                       ? `
                     <div class="notice-box danger" style="margin-bottom: 0;">
-                      <strong>Error:</strong> ${op.error}
+                      <strong>Error:</strong> ${html(op.error)}
                     </div>
                   `
                       : ""
@@ -154,12 +146,7 @@ export function renderActivityView(container: HTMLElement) {
                       ? `
                     <div style="font-size: 12px;">
                       <strong>Generated Artifacts:</strong>
-                      ${op.artifact_ids
-                        .map(
-                          (aid) =>
-                            `<a href="${api.getMediaUrl(aid)}" target="_blank" class="code-pill" style="margin-right: 6px; text-decoration: none; color: var(--primary);">${aid}</a>`
-                        )
-                        .join("")}
+                      <div class="activity-artifacts">${op.artifact_ids.map(id => identifier(id, api.getMediaUrl(id))).join("")}</div>
                     </div>
                   `
                       : ""
@@ -196,12 +183,17 @@ export function renderActivityView(container: HTMLElement) {
       </div>
     `;
 
-    // Row expansion click
-    contentDiv.querySelectorAll("[data-op-row-id]").forEach((row) => {
-      row.addEventListener("click", () => {
-        const opId = (row as HTMLElement).dataset.opRowId;
-        expandedOpId = expandedOpId === opId ? null : (opId || null);
+    contentDiv.querySelectorAll<HTMLElement>("[data-op-row-id]").forEach(row => {
+      row.addEventListener("click", event => {
+        const interactive = (event.target as HTMLElement).closest("button, a");
+        if (interactive && !interactive.hasAttribute("data-expand-op")) return;
+        const id = row.dataset.opRowId!;
+        expandedOpId = expandedOpId === id ? null : id;
         render();
+        if (interactive) {
+          [...contentDiv.querySelectorAll<HTMLElement>("[data-op-row-id]")]
+            .find(next => next.dataset.opRowId === id)?.querySelector<HTMLButtonElement>("[data-expand-op]")?.focus();
+        }
       });
     });
   }
@@ -217,4 +209,25 @@ export function renderActivityView(container: HTMLElement) {
   };
 
   loadOperations();
+}
+
+
+function parameterSummary(op: OperationRecord) {
+  const input = op.inputs;
+  if (op.name === "compare_captures") {
+    const before = input.before_ms ?? input.at_ms ?? 0;
+    const after = input.after_ms ?? input.at_ms ?? before;
+    const occurrence = input.event_occurrence ?? 0;
+    const alignment = input.event_name
+      ? `${input.event_name} · occurrence ${input.before_occurrence ?? occurrence} vs ${input.after_occurrence ?? occurrence}`
+      : input.sim_tick != null ? `Tick ${input.sim_tick}` : `${before}ms vs ${after}ms`;
+    const outputs = [input.generate_clip && "clip", input.generate_diff && "diff"].filter(Boolean).join(" + ");
+    return [alignment, outputs].filter(Boolean).join(" · ");
+  }
+  if (input.at_ms != null) return `${input.at_ms}ms`;
+  if (input.from_ms != null && input.to_ms != null) return `${input.from_ms}–${input.to_ms}ms`;
+  return Object.entries(input)
+    .filter(([key, value]) => key !== "capture_id" && (typeof value === "string" || typeof value === "number"))
+    .slice(0, 2)
+    .map(([key, value]) => `${key.replaceAll("_", " ")} ${typeof value === "string" ? shortId(value) : value}`).join(" · ");
 }

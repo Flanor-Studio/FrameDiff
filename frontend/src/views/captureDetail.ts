@@ -1,10 +1,11 @@
+import { html, identifier, jsonDetails, reviewBadge, shortId } from "../ui";
 import { api, Artifact, CaptureDetail, GameplayEvent, ReviewRecord } from "../api";
 
 export async function renderCaptureDetail(container: HTMLElement, captureId: string, initialParams: URLSearchParams) {
   container.innerHTML = `
     <div class="container">
       <div style="text-align: center; padding: 60px; color: var(--text-muted);">
-        Loading capture evidence bundle ${captureId}...
+        Loading capture evidence bundle ${html(captureId)}...
       </div>
     </div>
   `;
@@ -13,13 +14,13 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
   let reviews: ReviewRecord[] = [];
   try {
     detail = await api.getCapture(captureId);
-    reviews = (await api.listReviews({ target_id: captureId })).reviews || [];
+    reviews = (await api.listReviews({ target_type: "capture", target_id: captureId })).reviews || [];
   } catch (err: any) {
     container.innerHTML = `
       <div class="container">
         <div style="margin-bottom: 16px;"><a href="#/captures" class="btn btn-sm">&larr; Back to Captures</a></div>
         <div class="notice-box" style="background: var(--danger-bg); color: var(--danger); border-color: var(--danger);">
-          Failed to load capture '${captureId}': ${err.message}
+          Failed to load capture '${html(captureId)}': ${html(err.message)}
         </div>
       </div>
     `;
@@ -27,7 +28,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
   }
 
   const manifest = detail.manifest;
-  const durationMs = detail.video.probe?.duration_ms || (manifest.resolution ? 0 : 0);
+  const durationMs = detail.video.probe?.duration_ms ?? 0;
   const framesIndex = detail.frames_index || [];
   const hasAudio = Boolean(detail.video.probe?.has_audio);
 
@@ -38,6 +39,9 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
   let currentTimeMs = 0;
   let currentSimTick: number | null = null;
   let currentSimTimeMs: number | null = null;
+  let rate = 1;
+  let volume = 1;
+  let isZoomed = false;
 
   // Initial time or event from URL
   const initT = initialParams.get("t");
@@ -56,7 +60,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
   if (initArtId && detail.artifacts) {
     const art = detail.artifacts.find((a) => a.id === initArtId);
     if (art) {
-      activeArtifact = art;
+      activeArtifact = art.id === detail.video.artifact_id ? null : art;
       if (art.timestamp_ms != null) currentTimeMs = art.timestamp_ms;
     }
   }
@@ -84,6 +88,39 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
 
   syncTimeModel(currentTimeMs);
 
+  function evidenceRows() {
+    const byId = new Set(detail.artifacts.map(a => a.id));
+    const children = new Map<string, Artifact[]>();
+    for (const artifact of detail.artifacts) {
+      const parent = artifact.source_artifact_id;
+      if (!parent || !byId.has(parent)) continue;
+      if (!children.has(parent)) children.set(parent, []);
+      children.get(parent)!.push(artifact);
+    }
+    const seen = new Set<string>();
+    function row(a: Artifact, depth: number): string {
+      if (seen.has(a.id)) return "";
+      seen.add(a.id);
+      const selected = activeArtifact?.id === a.id || (!activeArtifact && a.id === detail.video.artifact_id);
+      const preview = ["image", "diff", "contact_sheet"].includes(a.kind)
+        ? `<img src="${api.getMediaUrl(a.id)}" loading="lazy" alt="">` : "";
+      return `<div class="evidence-row${selected ? " evidence-selected" : ""}" style="--depth: ${Math.min(depth, 3)}">
+        <button class="evidence-select" type="button" data-artifact-id="${html(a.id)}" aria-label="Inspect ${html(a.kind)} ${html(shortId(a.id))}" aria-pressed="${selected}">
+          ${preview}<span><span class="badge badge-${a.kind === "video" ? "info" : "neutral"}">${html(a.kind.toUpperCase())}</span>
+          ${a.timestamp_ms == null ? "" : `<span class="code-pill">${a.timestamp_ms} ms</span>`}</span>
+        </button>
+        <div class="evidence-id">${identifier(a.id)}
+          ${a.legacy ? '<span class="badge badge-neutral">Legacy evidence</span>' : ""}
+          ${a.width && a.height ? `<span>${a.width}×${a.height}</span>` : ""}
+          ${a.source_artifact_id && !byId.has(a.source_artifact_id) ? `<span>Parent ${identifier(a.source_artifact_id)}</span>` : ""}
+          ${a.crop_rect ? `<span>Crop [${a.crop_rect.join(",")}]</span>` : ""}
+        </div>
+      </div>${(children.get(a.id) ?? []).map(child => row(child, depth + 1)).join("")}`;
+    }
+    const roots = detail.artifacts.filter(a => !a.source_artifact_id || !byId.has(a.source_artifact_id));
+    return [...roots, ...detail.artifacts].map(a => row(a, 0)).join("");
+  }
+
   function renderView() {
     const measuredFrame = activeArtifact?.transform_params?.frame;
     container.innerHTML = `
@@ -93,18 +130,12 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
           <div>
             <div style="display: flex; align-items: center; gap: 10px; margin-bottom: 4px;">
               <a href="#/captures" class="btn btn-sm" style="color: var(--text-muted);">&larr; Captures</a>
-              <h1 style="font-size: 18px; font-weight: 700; font-family: var(--font-mono);">${captureId}</h1>
-              <span class="badge badge-neutral" style="font-weight: 600;">${manifest.scenario || "default"}</span>
-              ${
-                reviews.length > 0
-                  ? `<span class="badge badge-${reviews[0].decision === "accepted" ? "success" : reviews[0].decision === "needs_work" ? "warning" : "neutral"}">
-                      ${reviews[0].decision.toUpperCase()}
-                    </span>`
-                  : '<span class="badge badge-neutral">UNREVIEWED</span>'
-              }
+              <h1 style="font-size: 18px; font-weight: 700; font-family: var(--font-mono);">${identifier(captureId)}</h1>
+              <span class="badge badge-neutral" dir="auto" style="font-weight: 600;">${html(manifest.scenario || "default")}</span>
+              ${reviewBadge(reviews[0]?.decision ?? "unreviewed")}
             </div>
             <div style="color: var(--text-muted); font-size: 12px; display: flex; gap: 12px; flex-wrap: wrap;">
-              <span><strong>Build:</strong> ${manifest.build || "unknown"}</span>
+              <span><strong>Build:</strong> ${manifest.build ? identifier(manifest.build) : "unknown"}</span>
               <span><strong>Seed:</strong> ${manifest.seed ?? "none"}</span>
               <span><strong>Resolution:</strong> ${manifest.resolution ? `${manifest.resolution[0]}x${manifest.resolution[1]}` : "unknown"}</span>
               <span><strong>Created:</strong> ${new Date(manifest.created_at).toLocaleString()}</span>
@@ -131,104 +162,95 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                 <!-- Video or Image dynamically loaded -->
               </div>
 
-              <!-- Media Controls Bar -->
-              <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; flex-wrap: wrap; gap: 10px;">
-                <div style="display: flex; align-items: center; gap: 8px;">
-                  <button id="play-pause-btn" class="btn btn-sm">Play</button>
-                  <span id="time-display" style="font-family: var(--font-mono); font-size: 12px; color: var(--text-muted);">
-                    0:00 / 0:00
-                  </span>
-                  <select id="playback-rate" class="btn btn-sm" style="padding: 3px 6px;">
-                    <option value="0.25">0.25x</option>
-                    <option value="0.5">0.5x</option>
-                    <option value="1" selected>1.0x</option>
-                    <option value="2">2.0x</option>
-                  </select>
+              <div class="inspector-transport" role="group" aria-label="Media transport">
+                <div style="display: flex; justify-content: space-between; align-items: center; margin-top: 10px; flex-wrap: wrap; gap: 10px;">
+                  <div style="display: flex; align-items: center; gap: 8px;">
+                    <button id="play-pause-btn" class="btn btn-sm">Play</button>
+                    <span id="time-display" style="font-family: var(--font-mono); font-size: 12px; color: var(--text-muted);">
+                      0:00 / 0:00
+                    </span>
+                    <select id="playback-rate" aria-label="Playback speed" class="btn btn-sm" style="padding: 3px 6px;">
+                      <option value="0.25">0.25x</option>
+                      <option value="0.5">0.5x</option>
+                      <option value="1" selected>1.0x</option>
+                      <option value="2">2.0x</option>
+                    </select>
+                  </div>
+                  <div style="display: flex; align-items: center; gap: 8px;">
+                    ${
+                      hasAudio
+                        ? `
+                      <label style="font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 4px;">
+                        <span>Vol</span>
+                        <input type="range" id="volume-slider" min="0" max="1" step="0.1" value="1" style="width: 70px;" />
+                      </label>
+                    `
+                        : '<span class="badge badge-neutral" title="Recording contains no audio stream">No Audio</span>'
+                    }
+                    <button id="fit-zoom-btn" class="btn btn-sm" title="Toggle 100% Zoom / Fit">Fit / Zoom</button>
+                    <button id="view-video-btn" class="btn btn-sm" ${!activeArtifact ? 'style="display:none"' : ""}>View Video</button>
+                  </div>
                 </div>
-                <div style="display: flex; align-items: center; gap: 8px;">
-                  ${
-                    hasAudio
-                      ? `
-                    <label style="font-size: 12px; color: var(--text-muted); display: flex; align-items: center; gap: 4px;">
-                      <span>Vol</span>
-                      <input type="range" id="volume-slider" min="0" max="1" step="0.1" value="1" style="width: 70px;" />
-                    </label>
-                  `
-                      : '<span class="badge badge-neutral" title="Recording contains no audio stream">No Audio</span>'
-                  }
-                  <button id="fit-zoom-btn" class="btn btn-sm" title="Toggle 100% Zoom / Fit">Fit / Zoom</button>
-                  <button id="view-video-btn" class="btn btn-sm" ${!activeArtifact ? 'style="display:none"' : ""}>View Video</button>
+                <div class="timeline-track-wrap">
+                  <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted);">
+                    <span>0 ms</span>
+                    <span style="font-weight: 600;">Event Timeline (${detail.events.length} events)</span>
+                    <span>${durationMs} ms</span>
+                  </div>
+                  <div class="timeline-track" id="timeline-track">
+                    <div class="timeline-playhead" id="timeline-playhead" style="left: ${durationMs ? Math.min(100, Math.max(0, currentTimeMs / durationMs * 100)) : 0}%;"></div>
+                    ${detail.events
+                      .map((ev, idx) => {
+                        if (ev.video_seek_ms == null || durationMs <= 0) return "";
+                        const pct = Math.min(100, Math.max(0, (ev.video_seek_ms / durationMs) * 100));
+                        const isActive = activeEvent === ev;
+                        const kind = ev.event.match(/(?:^|[._-])(view|input|audio|music|sound)(?:$|[._-])/i)?.[1].toLowerCase();
+                        const category = kind === "view" || kind === "input" ? kind : kind ? "audio" : "other";
+                        const label = `${ev.event} · ${ev.video_seek_ms}ms`;
+                        return `
+                          <button type="button" class="timeline-marker marker-${category} ${isActive ? "active" : ""}"
+                               data-event-index="${idx}" style="left: ${pct}%;"
+                               title="${html(label)}" aria-label="${html(label)}" aria-pressed="${isActive}"></button>
+                        `;
+                      })
+                      .join("")}
+                  </div>
+                  <div class="timeline-legend" aria-label="Timeline event types">
+                    <span class="marker-view">View</span><span class="marker-input">Input</span><span class="marker-audio">Audio</span>
+                  </div>
                 </div>
-              </div>
-            </div>
 
-            <!-- Event Timeline -->
-            <div class="timeline-track-wrap">
-              <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted);">
-                <span>0 ms</span>
-                <span style="font-weight: 600;">Event Timeline (${detail.events.length} events)</span>
-                <span>${durationMs} ms</span>
-              </div>
-              <div class="timeline-track" id="timeline-track">
-                <div class="timeline-playhead" id="timeline-playhead" style="left: 0%;"></div>
-                ${detail.events
-                  .map((ev, idx) => {
-                    if (ev.video_seek_ms == null || durationMs <= 0) return "";
-                    const pct = Math.min(100, Math.max(0, (ev.video_seek_ms / durationMs) * 100));
-                    const isActive = activeEvent === ev;
-                    return `
-                      <div class="timeline-marker ${isActive ? "active" : ""}"
-                           data-event-index="${idx}"
-                           style="left: ${pct}%;"
-                           title="${ev.event} @ ${ev.timestamp_ms}ms (tick ${ev.sim_tick ?? "N/A"})">
-                      </div>
-                    `;
-                  })
-                  .join("")}
-              </div>
-            </div>
+                <div class="transport-step">
+                  <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px;">
+                    <div style="display: flex; gap: 6px;">
+                      <button id="prev-frame-btn" class="btn btn-sm" title="Seek back 50 ms">
+                        &larr; 50 ms
+                      </button>
+                      <button id="extract-frame-btn" class="btn btn-sm btn-primary" title="Extract the first video frame at or after the selected time">
+                        Extract Frame @ ${currentTimeMs}ms
+                      </button>
+                      <button id="next-frame-btn" class="btn btn-sm" title="Seek ahead 50 ms">
+                        50 ms &rarr;
+                      </button>
+                    </div>
+                    <div style="display: flex; gap: 8px;">
+                      <button id="open-crop-modal-btn" class="btn btn-sm" ${!activeArtifact || activeArtifact.kind !== "image" ? "disabled" : ""}>
+                        Crop Selection...
+                      </button>
+                      <button id="open-clip-modal-btn" class="btn btn-sm">
+                        Clip Interval...
+                      </button>
+                      <button id="open-audio-modal-btn" class="btn btn-sm" ${!hasAudio ? "disabled" : ""}>
+                        Audio Interval...
+                      </button>
+                    </div>
+                  </div>
 
-            <!-- Frame Stepper & Exact PTS Timing Box -->
-            <div class="card" style="padding: 12px;">
-              <div style="display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 10px; margin-bottom: 8px;">
-                <div style="display: flex; gap: 6px;">
-                  <button id="prev-frame-btn" class="btn btn-sm" title="Seek back 50 ms">
-                    &larr; 50 ms
-                  </button>
-                  <button id="extract-frame-btn" class="btn btn-sm btn-primary" title="Extract the first video frame at or after the selected time">
-                    Extract Frame @ ${currentTimeMs}ms
-                  </button>
-                  <button id="next-frame-btn" class="btn btn-sm" title="Seek ahead 50 ms">
-                    50 ms &rarr;
-                  </button>
-                </div>
-                <div style="display: flex; gap: 8px;">
-                  <button id="open-crop-modal-btn" class="btn btn-sm" ${!activeArtifact || activeArtifact.kind !== "image" ? "disabled" : ""}>
-                    Crop Selection...
-                  </button>
-                  <button id="open-clip-modal-btn" class="btn btn-sm">
-                    Clip Interval...
-                  </button>
-                  <button id="open-audio-modal-btn" class="btn btn-sm" ${!hasAudio ? "disabled" : ""}>
-                    Audio Interval...
-                  </button>
-                </div>
-              </div>
-
-              <!-- Timing Uncertainty & Synchronization Details -->
-              <div style="display: flex; gap: 12px; font-size: 11px; background: var(--bg-surface-alt); padding: 8px 12px; border-radius: var(--radius-sm); border: 1px solid var(--border-color); flex-wrap: wrap;">
-                <div>
-                  <span style="color: var(--text-muted);">Seek Time:</span>
-                  <span style="font-family: var(--font-mono); font-weight: 600;">${currentTimeMs} ms</span>
-                  <span style="color: var(--text-subtle);">(approx HTML video seek)</span>
-                </div>
-                <div>
-                  <span style="color: var(--text-muted);">Decoded frame</span>
-                  <span style="font-family: var(--font-mono); font-weight: 600;">${measuredFrame ? `${Number(measuredFrame.actual_ms.toFixed(3))} ms · frame ${measuredFrame.identity.ordinal} · PTS ${measuredFrame.identity.pts}` : "Select an extracted frame"}</span>
-                </div>
-                <div>
-                  <span style="color: var(--text-muted);">Sim Clock:</span>
-                  <span style="font-family: var(--font-mono); font-weight: 600;">${currentSimTick !== null ? `Tick ${currentSimTick} (${currentSimTimeMs}ms)` : "N/A"}</span>
+                  <div class="transport-clocks">
+                    <span class="code-pill" id="seek-clock" title="Approximate HTML video seek"></span>
+                    <span class="code-pill" id="sim-clock"></span>
+                    ${measuredFrame ? `<span class="code-pill" id="decoded-frame">Decoded ${Number(measuredFrame.actual_ms.toFixed(3))} ms · frame ${measuredFrame.identity.ordinal} · PTS ${measuredFrame.identity.pts}</span>` : ""}
+                  </div>
                 </div>
               </div>
             </div>
@@ -275,32 +297,8 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
 
               <!-- TAB: Evidence / Artifacts -->
               <div id="tab-evidence" style="${activeTab === "evidence" ? "display:block;" : "display:none;"}">
-                <div style="margin-bottom: 12px; font-size: 12px; color: var(--text-muted);">
-                  ${detail.artifacts.length} derived and source artifacts linked to this capture.
-                </div>
-                <div style="display: flex; flex-direction: column; gap: 8px; max-height: 480px; overflow-y: auto;">
-                  ${detail.artifacts
-                    .map((a) => {
-                      const isSel = activeArtifact && activeArtifact.id === a.id;
-                      const badgeClass = a.kind === "video" ? "badge-info" : a.kind === "diff" ? "badge-danger" : "badge-neutral";
-                      return `
-                        <div class="card" style="padding: 8px 10px; cursor: pointer; border-color: ${isSel ? "var(--primary)" : "var(--border-color)"}; background: ${isSel ? "var(--bg-surface-alt)" : "var(--bg-surface)"};" data-artifact-id="${a.id}">
-                          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                            <span class="badge ${badgeClass}">${a.kind.toUpperCase()}</span>
-                            <span style="font-size: 11px; font-family: var(--font-mono); color: var(--text-muted);">${a.legacy ? "Legacy evidence" : a.timestamp_ms != null ? `${a.timestamp_ms} ms` : ""}</span>
-                          </div>
-                          <div style="font-family: var(--font-mono); font-size: 12px; font-weight: 600; color: var(--primary); margin-bottom: 2px; word-break: break-all;">
-                            ${a.id}
-                          </div>
-                          <div style="font-size: 11px; color: var(--text-muted); display: flex; gap: 8px;">
-                            ${a.width && a.height ? `<span>${a.width}x${a.height}</span>` : ""}
-                            ${a.source_artifact_id ? `<span>Parent: ${a.source_artifact_id}</span>` : ""}
-                            ${a.crop_rect ? `<span>Crop: [${a.crop_rect.join(",")}]</span>` : ""}
-                          </div>
-                        </div>
-                      `;
-                    })
-                    .join("")}
+                <div class="evidence-tree">
+                  ${evidenceRows()}
                 </div>
               </div>
 
@@ -313,25 +311,20 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                   ${detail.events
                     .map((ev, idx) => {
                       const isSel = activeEvent === ev;
-                      // Calculate occurrence count
-                      const sameNameEvents = detail.events.filter((e) => e.event === ev.event);
-                      const occurrence = ev.occurrence ?? sameNameEvents.indexOf(ev);
-
+                      const occurrence = ev.occurrence ?? detail.events.filter(e => e.event === ev.event).indexOf(ev);
+                      const label = `${ev.event} · ${ev.timestamp_ms} ms`;
+                      const controls = Array.isArray(ev.data?.controls) ? ev.data.controls.length : null;
                       return `
-                        <div class="card" style="padding: 8px 10px; cursor: pointer; border-color: ${isSel ? "var(--accent)" : "var(--border-color)"}; background: ${isSel ? "var(--bg-surface-alt)" : "var(--bg-surface)"};" data-event-list-index="${idx}">
-                          <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                            <span style="font-weight: 600; font-size: 12px; color: var(--text-main);">${ev.event}</span>
-                            <span class="badge badge-neutral">${ev.timestamp_ms}ms</span>
+                        <div class="card event-row${isSel ? " event-selected" : ""}">
+                          <div class="event-heading">
+                            <strong dir="auto">${html(label)}</strong>
+                            ${ev.video_seek_ms == null ? "" : `<button type="button" class="btn btn-sm" data-event-list-index="${idx}">Seek</button>`}
                           </div>
-                          <div style="display: flex; justify-content: space-between; font-size: 11px; color: var(--text-muted);">
+                          <div class="event-meta">
                             <span>Occurrence ${occurrence} · ${ev.video_seek_ms == null ? "No video mapping" : `Seek ${ev.video_seek_ms} ms`}</span>
-                            <span>Sim Tick: ${ev.sim_tick ?? "N/A"}</span>
+                            <span>Sim tick ${ev.sim_tick ?? "N/A"}</span>
                           </div>
-                          ${
-                            ev.data && Object.keys(ev.data).length > 0
-                              ? `<pre class="code-block" style="margin-top: 6px; padding: 6px; font-size: 11px;">${JSON.stringify(ev.data, null, 2)}</pre>`
-                              : ""
-                          }
+                          ${ev.data && Object.keys(ev.data).length ? jsonDetails(controls === null ? "Event data" : `${controls} controls`, ev.data) : ""}
                         </div>
                       `;
                     })
@@ -359,17 +352,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                   ${
                     detail.runtime.objects
                       ? Object.entries(detail.runtime.objects)
-                          .map(([name, obj]: [string, any]) => {
-                            return `
-                            <div class="card" style="padding: 8px 10px;">
-                              <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                                <span style="font-weight: 600; font-family: var(--font-mono); color: var(--primary); font-size: 12px;">${name}</span>
-                                <span class="badge badge-neutral">${obj.provenance || "recorded"}</span>
-                              </div>
-                              <pre class="code-block" style="padding: 6px; font-size: 11px; max-height: 180px;">${JSON.stringify(obj, null, 2)}</pre>
-                            </div>
-                          `;
-                          })
+                          .map(([name, obj]: [string, any]) => jsonDetails(`${name} · ${obj?.provenance || "recorded"}`, obj))
                           .join("")
                       : '<div style="color: var(--text-muted); font-size: 12px;">No recorded objects in runtime.json</div>'
                   }
@@ -394,7 +377,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                       <label style="font-size: 11px; color: var(--text-muted);">Decision Verdict</label>
                       <select id="review-decision" style="width: 100%;">
                         <option value="accepted">Accepted (Evidence Confirmed)</option>
-                        <option value="needs_work">Needs Work (Defect Found)</option>
+                        <option value="needs_work">Rejected (Defect Found)</option>
                         <option value="inconclusive">Inconclusive (Ambiguous/Caveats)</option>
                       </select>
                     </div>
@@ -427,15 +410,13 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                             return `
                             <div class="card" style="padding: 10px;">
                               <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 4px;">
-                                <span class="badge badge-${rev.decision === "accepted" ? "success" : rev.decision === "needs_work" ? "danger" : "neutral"}">
-                                  ${rev.decision.toUpperCase()}
-                                </span>
+                                ${reviewBadge(rev.decision)}
                                 <span style="font-size: 11px; color: var(--text-muted);">${new Date(rev.updated_at).toLocaleString()}</span>
                               </div>
-                              <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;">By: ${rev.reviewer}</div>
-                              ${rev.observations ? `<div style="font-size: 12px; margin-bottom: 4px;"><strong>Obs:</strong> ${rev.observations}</div>` : ""}
-                              ${rev.hypotheses ? `<div style="font-size: 12px; margin-bottom: 4px;"><strong>Hyp:</strong> ${rev.hypotheses}</div>` : ""}
-                              ${rev.limitations ? `<div style="font-size: 12px; margin-bottom: 4px; color: var(--text-muted);"><strong>Lim:</strong> ${rev.limitations}</div>` : ""}
+                              <div style="font-size: 12px; font-weight: 600; margin-bottom: 4px;">By: ${html(rev.reviewer)}</div>
+                              ${rev.observations ? `<div style="font-size: 12px; margin-bottom: 4px;"><strong>Obs:</strong> ${html(rev.observations)}</div>` : ""}
+                              ${rev.hypotheses ? `<div style="font-size: 12px; margin-bottom: 4px;"><strong>Hyp:</strong> ${html(rev.hypotheses)}</div>` : ""}
+                              ${rev.limitations ? `<div style="font-size: 12px; margin-bottom: 4px; color: var(--text-muted);"><strong>Lim:</strong> ${html(rev.limitations)}</div>` : ""}
 
                               ${
                                 rev.revisions && rev.revisions.length > 1
@@ -446,7 +427,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                                     ${rev.revisions
                                       .map(
                                         (r, rIdx) =>
-                                          `<div>#${rIdx + 1} (${r.decision}) by ${r.reviewer} @ ${new Date(r.timestamp).toLocaleTimeString()}: ${r.observations || "no notes"}</div>`
+                                          `<div>#${rIdx + 1} (${r.decision}) by ${html(r.reviewer)} @ ${new Date(r.timestamp).toLocaleTimeString()}: ${html(r.observations || "no notes")}</div>`
                                       )
                                       .join("")}
                                   </div>
@@ -490,29 +471,61 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
     const cropAncestry = container.querySelector("#crop-ancestry") as HTMLElement;
 
     let isVideoMode = !activeArtifact || activeArtifact.kind === "video";
-    let isZoomed = false;
+
+    playbackRate.value = String(rate);
+    if (volumeSlider) volumeSlider.value = String(volume);
+    const seekClock = container.querySelector<HTMLElement>("#seek-clock")!;
+    const simClock = container.querySelector<HTMLElement>("#sim-clock")!;
+    function updateClocks() {
+      seekClock.textContent = `Seek ${currentTimeMs} ms`;
+      simClock.textContent = currentSimTick === null ? "Sim clock N/A"
+        : `Sim tick ${currentSimTick}${currentSimTimeMs === null ? "" : ` · ${currentSimTimeMs} ms`}`;
+      if (!extractFrameBtn.disabled) extractFrameBtn.textContent = `Extract Frame @ ${currentTimeMs}ms`;
+    }
+    function seek(targetMs: number, showVideo = false) {
+      syncTimeModel(targetMs);
+      if (showVideo && activeArtifact) {
+        activeArtifact = null;
+        container.querySelector("#decoded-frame")?.remove();
+        (container.querySelector("#open-crop-modal-btn") as HTMLButtonElement).disabled = true;
+        isVideoMode = true;
+        updateViewport();
+        updateEvidenceSelection();
+      }
+      const video = viewportContainer.querySelector("video");
+      if (video) video.currentTime = targetMs / 1000;
+      timelinePlayhead.style.left = `${durationMs ? targetMs / durationMs * 100 : 0}%`;
+      updateClocks();
+    }
 
     // Render viewport media
     function updateViewport() {
+      playPauseBtn.disabled = !isVideoMode || !detail.video.available;
+      playbackRate.disabled = playPauseBtn.disabled;
+      if (volumeSlider) volumeSlider.disabled = playPauseBtn.disabled;
       if (isVideoMode) {
         cropToolbar.style.display = "none";
-        viewVideoBtn.style.display = "none";
+        viewVideoBtn.style.display = activeArtifact ? "inline-flex" : "none";
         viewportContainer.innerHTML = `
           <video id="main-video" playsinline preload="auto" style="width: 100%; height: 100%; ${isZoomed ? "object-fit: none;" : "object-fit: contain;"}">
-            <source src="${api.getMediaUrl(`${captureId}_video`)}" type="video/mp4" />
+            <source src="${api.getMediaUrl(activeArtifact?.id ?? detail.video.artifact_id ?? `${captureId}_video`)}" type="video/mp4" />
           </video>
         `;
 
         const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement;
-        video.currentTime = currentTimeMs / 1000.0;
+        if (!activeArtifact) video.currentTime = currentTimeMs / 1000.0;
+        video.playbackRate = rate;
+        video.volume = volume;
+        playPauseBtn.textContent = "Play";
 
         video.addEventListener("timeupdate", () => {
           const tMs = Math.round(video.currentTime * 1000);
-          currentTimeMs = tMs;
-          syncTimeModel(tMs);
           const durS = video.duration || durationMs / 1000.0 || 1;
-          const pct = Math.min(100, Math.max(0, (video.currentTime / durS) * 100));
-          timelinePlayhead.style.left = `${pct}%`;
+          if (!activeArtifact && video.isConnected) {
+            syncTimeModel(tMs);
+            const pct = Math.min(100, Math.max(0, (video.currentTime / durS) * 100));
+            timelinePlayhead.style.left = `${pct}%`;
+          }
 
           const curM = Math.floor(video.currentTime / 60);
           const curS = Math.floor(video.currentTime % 60);
@@ -520,7 +533,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
           const totS = Math.floor(durS % 60);
           timeDisplay.textContent = `${curM}:${curS.toString().padStart(2, "0")} / ${totM}:${totS.toString().padStart(2, "0")}`;
 
-          extractFrameBtn.textContent = `Extract Frame @ ${tMs}ms`;
+          updateClocks();
         });
 
         video.addEventListener("play", () => {
@@ -536,19 +549,19 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         };
 
         playbackRate.onchange = () => {
-          video.playbackRate = parseFloat(playbackRate.value);
+          video.playbackRate = rate = Number(playbackRate.value);
         };
 
         if (volumeSlider) {
           volumeSlider.oninput = () => {
-            video.volume = parseFloat(volumeSlider.value);
+            video.volume = volume = Number(volumeSlider.value);
           };
         }
       } else if (activeArtifact && activeArtifact.kind === "image") {
         viewVideoBtn.style.display = "inline-flex";
         cropToolbar.style.display = "block";
         if (activeArtifact.source_artifact_id) {
-          cropAncestry.textContent = `Parent: ${activeArtifact.source_artifact_id}`;
+          cropAncestry.innerHTML = "Parent " + identifier(activeArtifact.source_artifact_id);
         } else {
           cropAncestry.textContent = "Root Frame";
         }
@@ -561,10 +574,18 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         `;
 
         setupCropInteraction();
+      } else if (activeArtifact) {
+        cropToolbar.style.display = "none";
+        viewVideoBtn.style.display = "inline-flex";
+        const media = api.getMediaUrl(activeArtifact.id);
+        viewportContainer.innerHTML = activeArtifact.kind === "audio"
+          ? `<audio controls src="${media}"></audio>`
+          : `<img src="${media}" alt="Derived evidence" style="max-width: 100%; max-height: 100%;">`;
       }
     }
 
     updateViewport();
+    updateClocks();
 
     // Toggle Fit / Zoom
     fitZoomBtn.onclick = () => {
@@ -575,7 +596,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
     viewVideoBtn.onclick = () => {
       isVideoMode = true;
       activeArtifact = null;
-      updateViewport();
+      renderView();
     };
 
     // Crop interaction setup
@@ -713,60 +734,50 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
       }
     };
 
-    // Timeline seeking click
-    timelineTrack.onclick = (e) => {
-      const rect = timelineTrack.getBoundingClientRect();
-      const clickX = e.clientX - rect.left;
-      const pct = Math.max(0, Math.min(1, clickX / rect.width));
-      const targetMs = Math.round(pct * durationMs);
-      currentTimeMs = targetMs;
-      syncTimeModel(targetMs);
-
-      const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement | null;
-      if (video) {
-        video.currentTime = targetMs / 1000.0;
-      }
-      timelinePlayhead.style.left = `${pct * 100}%`;
-      extractFrameBtn.textContent = `Extract Frame @ ${targetMs}ms`;
-    };
-
-    // Timeline marker click
-    timelineTrack.querySelectorAll(".timeline-marker").forEach((marker) => {
-      marker.addEventListener("click", (e) => {
-        e.stopPropagation();
-        const idx = parseInt((marker as HTMLElement).dataset.eventIndex || "0", 10);
-        const ev = detail.events[idx];
-        if (ev) {
-          activeEvent = ev;
-          if (ev.video_seek_ms != null) {
-            syncTimeModel(ev.video_seek_ms);
-            const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement | null;
-            if (video) video.currentTime = Math.max(0, ev.video_seek_ms) / 1000;
-          }
-          activeTab = "events";
-          renderView();
-        }
+    function showTab(tab: typeof activeTab) {
+      activeTab = tab;
+      container.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach(button => {
+        const active = button.dataset.tab === tab;
+        button.classList.toggle("active", active);
+        container.querySelector<HTMLElement>("#tab-" + button.dataset.tab)!.style.display = active ? "block" : "none";
       });
-    });
+    }
 
-    // Frame stepping
-    prevFrameBtn.onclick = () => {
-      const step = 50;
-      currentTimeMs = Math.max(0, currentTimeMs - step);
-      syncTimeModel(currentTimeMs);
-      const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement | null;
-      if (video) video.currentTime = currentTimeMs / 1000.0;
-      extractFrameBtn.textContent = `Extract Frame @ ${currentTimeMs}ms`;
-    };
+    function updateEvidenceSelection() {
+      container.querySelectorAll<HTMLButtonElement>("[data-artifact-id]").forEach(button => {
+        const selected = button.dataset.artifactId === (activeArtifact?.id ?? detail.video.artifact_id);
+        button.setAttribute("aria-pressed", String(selected));
+        button.parentElement!.classList.toggle("evidence-selected", selected);
+      });
+    }
 
-    nextFrameBtn.onclick = () => {
-      const step = 50;
-      currentTimeMs = Math.min(durationMs, currentTimeMs + step);
-      syncTimeModel(currentTimeMs);
-      const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement | null;
-      if (video) video.currentTime = currentTimeMs / 1000.0;
-      extractFrameBtn.textContent = `Extract Frame @ ${currentTimeMs}ms`;
+    function chooseEvent(index: number) {
+      const event = detail.events[index];
+      activeEvent = event;
+      if (event.video_seek_ms != null) seek(event.video_seek_ms, true);
+      for (const marker of timelineTrack.querySelectorAll<HTMLButtonElement>(".timeline-marker")) {
+        const active = Number(marker.dataset.eventIndex) === index;
+        marker.classList.toggle("active", active);
+        marker.setAttribute("aria-pressed", String(active));
+      }
+      for (const [i, row] of [...container.querySelectorAll(".event-row")].entries()) {
+        row.classList.toggle("event-selected", i === index);
+      }
+      showTab("events");
+    }
+
+    timelineTrack.onclick = event => {
+      const marker = (event.target as HTMLElement).closest<HTMLElement>("[data-event-index]");
+      if (marker) {
+        chooseEvent(Number(marker.dataset.eventIndex));
+        return;
+      }
+      const rect = timelineTrack.getBoundingClientRect();
+      const fraction = Math.max(0, Math.min(1, (event.clientX - rect.left) / rect.width));
+      seek(Math.round(fraction * durationMs), true);
     };
+    prevFrameBtn.onclick = () => seek(Math.max(0, currentTimeMs - 50), true);
+    nextFrameBtn.onclick = () => seek(Math.min(durationMs, currentTimeMs + 50), true);
 
     // Extract frame button
     extractFrameBtn.onclick = async () => {
@@ -787,6 +798,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         alert(`Failed to extract frame: ${err.message}`);
       } finally {
         extractFrameBtn.disabled = false;
+        updateClocks();
       }
     };
 
@@ -800,49 +812,24 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
       }, 2000);
     };
 
-    // Tabs switching
-    container.querySelectorAll(".tab-btn").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const tab = (btn as HTMLElement).dataset.tab as any;
-        if (tab) {
-          activeTab = tab;
-          renderView();
-        }
-      });
+    container.querySelectorAll<HTMLButtonElement>("[data-tab]").forEach(btn => {
+      btn.onclick = () => showTab(btn.dataset.tab as typeof activeTab);
     });
 
-    // Artifact selection in Evidence tab
-    container.querySelectorAll("[data-artifact-id]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const artId = (el as HTMLElement).dataset.artifactId;
-        const art = detail.artifacts.find((a) => a.id === artId);
-        if (art) {
-          activeArtifact = art;
-          isVideoMode = art.kind === "video";
-          if (art.timestamp_ms != null) {
-            currentTimeMs = art.timestamp_ms;
-            syncTimeModel(art.timestamp_ms);
-          }
-          renderView();
-        }
-      });
+    container.querySelectorAll<HTMLButtonElement>("[data-artifact-id]").forEach(btn => {
+      btn.onclick = () => {
+        const artifact = detail.artifacts.find(a => a.id === btn.dataset.artifactId);
+        if (!artifact) return;
+        activeArtifact = artifact.id === detail.video.artifact_id ? null : artifact;
+        if (artifact.timestamp_ms != null) syncTimeModel(artifact.timestamp_ms);
+        renderView();
+        [...container.querySelectorAll<HTMLButtonElement>("[data-artifact-id]")]
+          .find(button => button.dataset.artifactId === artifact.id)?.focus({ preventScroll: true });
+      };
     });
 
-    // Event selection in Events tab
-    container.querySelectorAll("[data-event-list-index]").forEach((el) => {
-      el.addEventListener("click", () => {
-        const idx = parseInt((el as HTMLElement).dataset.eventListIndex || "0", 10);
-        const ev = detail.events[idx];
-        if (ev) {
-          activeEvent = ev;
-          if (ev.video_seek_ms != null) {
-            syncTimeModel(ev.video_seek_ms);
-            const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement | null;
-            if (video) video.currentTime = Math.max(0, ev.video_seek_ms) / 1000;
-          }
-          renderView();
-        }
-      });
+    container.querySelectorAll<HTMLButtonElement>("[data-event-list-index]").forEach(btn => {
+      btn.onclick = () => chooseEvent(Number(btn.dataset.eventListIndex));
     });
 
     // Save review button
@@ -869,7 +856,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
             limitations,
           });
           if (res.ok) {
-            reviews = (await api.listReviews({ target_id: captureId })).reviews || [];
+            reviews = (await api.listReviews({ target_type: "capture", target_id: captureId })).reviews || [];
             activeTab = "reviews";
             renderView();
           }

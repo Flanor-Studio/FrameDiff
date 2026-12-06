@@ -109,7 +109,7 @@ def test_http_visual_review_and_derived_artifact(tmp_path):
     project.mkdir()
     make_still(project / "base.png")
     make_still(project / "head.png", (1, 1))
-    store = ArtifactStore(project / ".game-observer")
+    store = ArtifactStore(project / ".framediff")
     history = VisualHistory(store, Catalog(store.base_dir / "catalog.db"), "demo")
     first = history.apply(Submission.model_validate(dict(revision="one", branch="main",
         subjects=[dict(key="game", kind="screen")], observations=[dict(subject="game", file="base.png")])), project)

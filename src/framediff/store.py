@@ -17,6 +17,7 @@ import uuid
 from framediff.contracts import (
     Artifact,
     CAPTURE_BUNDLE_VERSION,
+    DEFAULT_ARTIFACT_DIR,
     CaptureManifest,
     DERIVATION_VERSION,
     GameplayEvent,
@@ -26,6 +27,7 @@ from framediff.media import compute_file_hash
 
 
 CONFIG_FILENAMES = ["observer.json", "game-observer.json", ".observer.json"]
+LEGACY_ARTIFACT_DIR = ".game-observer"
 
 
 def find_project_root(start_dir: Optional[Path] = None) -> Path:
@@ -35,7 +37,7 @@ def find_project_root(start_dir: Optional[Path] = None) -> Path:
         for cfg in CONFIG_FILENAMES:
             if (parent / cfg).exists():
                 return parent
-        if (parent / ".game-observer").is_dir():
+        if any((parent / name).is_dir() for name in (DEFAULT_ARTIFACT_DIR, LEGACY_ARTIFACT_DIR)):
             return parent
         if (parent / ".git").exists():
             return parent
@@ -45,16 +47,20 @@ def find_project_root(start_dir: Optional[Path] = None) -> Path:
 def load_project_config(project_dir: Optional[Path] = None) -> ProjectConfig:
     """Load project config from observer.json or return default config."""
     root = find_project_root(project_dir)
+    artifact_dir = DEFAULT_ARTIFACT_DIR
+    if not (root / artifact_dir).exists() and (root / LEGACY_ARTIFACT_DIR).is_dir():
+        artifact_dir = LEGACY_ARTIFACT_DIR
     for cfg in CONFIG_FILENAMES:
         cfg_file = root / cfg
         if cfg_file.is_file():
             try:
                 with open(cfg_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
+                data.setdefault("artifact_dir", artifact_dir)
                 return ProjectConfig.model_validate(data)
             except Exception:
                 pass
-    return ProjectConfig(project_id=root.name)
+    return ProjectConfig(project_id=root.name, artifact_dir=artifact_dir)
 
 
 class ArtifactStore:

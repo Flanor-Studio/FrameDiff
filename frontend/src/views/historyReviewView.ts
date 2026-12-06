@@ -1,3 +1,4 @@
+import { identifier } from "../ui";
 import { anchor, element, read, readable, select, url, write } from "./historyUi";
 import type { Observation, Project, Subject } from "./historyUi";
 
@@ -53,7 +54,9 @@ export async function reviewQueue(root: HTMLElement, scope: URLSearchParams, pro
         new URLSearchParams({project:project.id}));
       const list = element("ul");
       list.append(describeDecision(scope, d));
-      panel.append(element("h3", "Saved decision"), list, element("p", `Artifact SHA-256 ${d.artifact}`),
+      const artifact = element("p");
+      artifact.innerHTML = "Artifact SHA-256 " + identifier(d.artifact);
+      panel.append(element("h3", "Saved decision"), list, artifact,
         element("p", new Date(d.created_at).toLocaleString()), anchor("Decision JSON", d.address));
     } catch (error) { panel.append(element("p", String(error), "notice-box danger")); }
   }

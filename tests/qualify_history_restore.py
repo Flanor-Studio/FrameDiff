@@ -29,7 +29,7 @@ def measure(project):
     with tempfile.TemporaryDirectory(prefix="framediff-restore-") as temp:
         scratch = Path(temp)
         root = scratch / "project"
-        base = root / ".game-observer"
+        base = root / ".framediff"
         shutil.copytree(source, base, ignore=shutil.ignore_patterns("staging", "cache", "catalog.db*"))
         for name in [*CONFIG_FILENAMES, "visual-history.json"]:
             if (project / name).is_file():

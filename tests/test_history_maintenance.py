@@ -25,7 +25,7 @@ VARIANT = {"viewport": [96, 64]}
 
 
 def open_history(root):
-    store = ArtifactStore(root / ".game-observer")
+    store = ArtifactStore(root / ".framediff")
     return VisualHistory(store, Catalog(store.base_dir / "catalog.db"), "demo")
 
 

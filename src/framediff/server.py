@@ -17,7 +17,7 @@ from pathlib import Path
 import re
 import secrets
 import time
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Literal, Optional, Tuple
 import uuid
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
@@ -254,6 +254,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/v1/captures")
     def list_captures(
         scenario: Optional[str] = None,
+        review_status: Optional[Literal["unreviewed", "accepted", "needs_work", "inconclusive"]] = None,
         query: Optional[str] = None,
         sort_by: str = "created_at",
         sort_desc: bool = True,
@@ -265,6 +266,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
             store=store,
             catalog=catalog,
             scenario=scenario,
+            review_status=review_status,
             query=query,
             sort_by=sort_by,
             sort_desc=sort_desc,

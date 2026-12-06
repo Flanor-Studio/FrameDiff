@@ -30,7 +30,10 @@ export function url(params: URLSearchParams, changes: Params = {}) {
 
 export function element<K extends keyof HTMLElementTagNameMap>(tag: K, value = "", cls = "") {
   const el = document.createElement(tag);
-  if (value) el.textContent = value;
+  if (value) {
+    el.textContent = value;
+    el.dir = "auto";
+  }
   if (cls) el.className = cls;
   return el;
 }
@@ -38,7 +41,10 @@ export function element<K extends keyof HTMLElementTagNameMap>(tag: K, value = "
 export function svgElement<K extends keyof SVGElementTagNameMap>(tag: K, attrs: Record<string, string | number>, content = "") {
   const node = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs)) node.setAttribute(k, String(v));
-  node.textContent = content;
+  if (content) {
+    node.textContent = content;
+    node.setAttribute("unicode-bidi", "plaintext");
+  }
   return node;
 }
 

@@ -10,7 +10,28 @@ from framediff.contracts import (
     CaptureManifest,
     GameplayEvent,
 )
-from framediff.store import ArtifactStore
+from framediff.store import ArtifactStore, find_project_root, load_project_config
+
+
+def test_default_artifact_dir_and_legacy_discovery(tmp_path):
+    nested = tmp_path / "subdir"
+    nested.mkdir()
+    assert load_project_config(tmp_path).artifact_dir == ".framediff"
+    (tmp_path / ".framediff").mkdir()
+    assert find_project_root(nested) == tmp_path
+    (tmp_path / ".framediff").rmdir()
+
+    (tmp_path / ".game-observer").mkdir()
+    assert load_project_config(nested).artifact_dir == ".game-observer"
+    (tmp_path / "observer.json").write_text('{"project_id":"old-project"}')
+    assert load_project_config(nested).artifact_dir == ".game-observer"
+
+    (tmp_path / ".framediff").mkdir()
+    (tmp_path / "observer.json").unlink()
+    assert load_project_config(nested).artifact_dir == ".framediff"
+
+    (tmp_path / "observer.json").write_text('{"artifact_dir":".game-observer"}')
+    assert load_project_config(nested).artifact_dir == ".game-observer"
 
 
 def test_artifact_store_bundle_creation(tmp_path: Path, sample_video: Path):
