@@ -57,7 +57,7 @@ def update() -> dict:
     prefix = Path(sys.prefix)
     uv_tool = (prefix / "uv-receipt.toml").is_file()
     # uv records the wheel path for future tool upgrades.
-    cache = prefix.parent / ".framediff-releases" if uv_tool else None
+    cache = prefix / "framediff-releases" if uv_tool else None
     if cache is not None:
         cache.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=cache) as stage:
