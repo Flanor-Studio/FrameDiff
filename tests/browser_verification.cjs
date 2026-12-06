@@ -398,7 +398,7 @@ async function verifyRecordedRoutes(page, projectDir, framediff) {
   const navigate = hash => page.eval(`location.hash = ${JSON.stringify(hash)}`);
   const isState = (key, label) =>
     `location.hash === '#/replay?view=${key}' &&
-    document.querySelector('.replay-player h2')?.textContent === '${label}' &&
+    document.querySelector('.replay-breadcrumb [aria-current="page"]')?.textContent === '${label}' &&
     document.querySelector('.replay-stage img')?.naturalWidth > 0`;
   const graphReady = `document.querySelectorAll('.route-card img').length === 3 &&
     [...document.querySelectorAll('.route-card img')].every(img => img.naturalWidth > 0)`;
@@ -406,6 +406,17 @@ async function verifyRecordedRoutes(page, projectDir, framediff) {
     const event = {key, code: key, windowsVirtualKeyCode: keyCode};
     await page.send('Input.dispatchKeyEvent', {...event, type: 'rawKeyDown'});
     await page.send('Input.dispatchKeyEvent', {...event, type: 'keyUp'});
+  };
+  const openRouteByKeyboard = async href => {
+    await page.eval("document.querySelector('.route-panel').focus()");
+    for (let tab = 0; tab < 20; tab++) {
+      await press('Tab', 9);
+      if (await page.eval(`document.activeElement?.getAttribute('href') === ${JSON.stringify(href)}`)) {
+        await press('Enter', 13);
+        return;
+      }
+    }
+    throw Error(`Route link was not reachable by keyboard: ${href}`);
   };
   await navigate('#/map');
   await page.until(`document.querySelector('.map-modes a[aria-current]')?.textContent === 'Visual history' &&
@@ -418,29 +429,24 @@ async function verifyRecordedRoutes(page, projectDir, framediff) {
   await page.until(`document.querySelector('.route-start')?.closest('a').textContent === 'Main menuStart' &&
     document.querySelectorAll('.route-card[href="#/replay?view=menu"]').length === 1 &&
     document.querySelector('.recorded-build')?.textContent.includes('browser-replay-build') &&
-    document.querySelector('.route-action[href="#/replay?view=menu&input=play"]')?.ariaLabel ===
+    document.querySelector('.route-action[href="#/replay?view=menu&input=play"]')?.title ===
       'Play game · Main menu → Level 1' &&
-    document.querySelector('.route-action[href="#/replay?view=settings&input=back"]')?.ariaLabel ===
+    document.querySelector('.route-returns a[href="#/replay?view=settings&input=back"]')?.title ===
       'Back · Settings → Main menu' &&
-    document.querySelectorAll('.route-line').length === 5 &&
-    document.querySelectorAll('.route-return').length === 2 &&
-    new Set([...document.querySelectorAll('.route-line')].map(path => path.getAttribute('d'))).size === 5`);
+    document.querySelectorAll('.route-line').length === 3 &&
+    document.querySelectorAll('.route-returns a[href="#/replay?view=settings&input=refresh"]').length === 1 &&
+    new Set([...document.querySelectorAll('.route-line')].map(path => path.getAttribute('d'))).size === 3`);
   await page.until(`(() => {
-    const cards = [...document.querySelectorAll('.route-card')];
+    const nodes = [...document.querySelectorAll('.route-node')];
     const panel = document.querySelector('.route-panel');
     return panel.scrollWidth > panel.clientWidth &&
       document.documentElement.scrollWidth === document.documentElement.clientWidth &&
-      cards[0].offsetLeft < cards[1].offsetLeft && cards[1].offsetLeft === cards[2].offsetLeft;
+      nodes[0].offsetLeft < nodes[1].offsetLeft && nodes[1].offsetLeft === nodes[2].offsetLeft;
   })()`);
   await page.setViewport(1440, 900);
   await page.until(graphReady);
 
-  // Follow the Settings card using the browser's tab order and keyboard activation.
-  await page.eval("document.querySelector('.route-panel').focus()");
-  await press('Tab', 9);
-  await press('Tab', 9);
-  await page.until(`document.activeElement?.getAttribute('href') === '#/replay?view=settings'`);
-  await press('Enter', 13);
+  await openRouteByKeyboard('#/replay?view=settings');
   await page.until(isState('settings', 'Settings'));
   await page.type('.replay-directory input', 'level');
   await page.until("document.querySelectorAll('.replay-directory li:not([hidden])').length === 1");
@@ -450,11 +456,7 @@ async function verifyRecordedRoutes(page, projectDir, framediff) {
 
   await navigate('#/map?mode=routes');
   await page.until(graphReady);
-  await page.eval("document.querySelectorAll('.route-card')[2].focus()");
-  await press('Tab', 9);
-  await press('Tab', 9);
-  await page.until(`document.activeElement?.getAttribute('href') === '#/replay?view=menu&input=configure%3Aaudio'`);
-  await press('Enter', 13);
+  await openRouteByKeyboard('#/replay?view=menu&input=configure%3Aaudio');
   await page.until("location.hash.endsWith('input=configure%3Aaudio') && document.querySelector('.replay-stage video')?.currentTime > 0");
   await page.until(isState('settings', 'Settings'));
 
@@ -695,7 +697,7 @@ async function main() {
     console.log('[Browser Verification] 6. Extracting exact frame @ 600ms...');
     await page.click('#extract-frame-btn');
     await page.until("!!document.querySelector('#active-image')", 20000);
-    await page.until("document.body.innerText.includes('Decoded frame') && document.body.innerText.includes('· PTS ')");
+    await page.until("document.querySelector('#decoded-frame')?.textContent.includes('· PTS ')");
     console.log('[Browser Verification] Frame extracted with measured timing.');
 
     // Perform interactive crop
@@ -728,7 +730,9 @@ async function main() {
     await page.eval("window.location.hash = '#/compare?before=cap_0001_820703&after=cap_0002_863273&event=fountain_observed'");
     await page.until("!!document.querySelector('#run-compare-btn')");
     await page.click('#run-compare-btn');
-    await page.until("!!document.querySelector('img[src*=\"cmp_diff\"]')", 25000);
+    await page.until("!!document.querySelector('#cmp-tab-diff:not(:disabled)')", 25000);
+    await page.click('#cmp-tab-diff');
+    await page.until("document.querySelector('#cmp-panel-diff:not([hidden]) output')?.textContent.includes('% pixels changed')");
     console.log('[Browser Verification] Comparison artifacts loaded.');
 
     // Screenshot 3: Desktop Comparison

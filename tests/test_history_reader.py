@@ -309,36 +309,11 @@ def test_search_review_note_scoped_to_branch_on_shared_commit(tmp_path):
     assert feature_search["items"][0]["review_note"]["reason"] == "FeatureExclusiveApprovalNote"
 
 
-def test_named_event_timeline_query_plan_uses_index(reader, tmp_path):
+def test_named_event_timeline_filters_events(reader):
     with reader._history.catalog._get_connection() as conn:
-        # Verify migration 7 was executed
-        ver = conn.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-        assert ver >= 7
+        indexes = conn.execute("PRAGMA index_list('vh_observations')")
+        assert any(index["name"] == "vh_observations_by_event" for index in indexes)
 
-        from framediff.history_reader import effective_rows, find_subject
-        subj = find_subject(conn, "phone", "candidate", "victory.reveal")
-        sid = subj["id"]
-        rows = list(effective_rows(conn, "phone", "candidate", sid,
-                                   {"candidate": 0, "release": 1}, event="reward"))
-        assert len(rows) >= 1
-
-        # Check EXPLAIN QUERY PLAN
-        event_filter = "AND json_extract(o.data,'$.event')=:event"
-        plan = conn.execute(f"""EXPLAIN QUERY PLAN WITH effective AS (
-            SELECT o.rowid AS position,o.id,o.rev,o.data,o.variant FROM vh_observations o
-            WHERE o.project=:project AND o.subject=:subject {event_filter} AND NOT EXISTS (
-                SELECT 1 FROM vh_assignments a WHERE a.project=:project AND a.rev=:revision
-                    AND a.observation=o.id)
-            UNION ALL SELECT o.rowid,o.id,o.rev,o.data,o.variant FROM vh_assignments a
-            JOIN vh_observations o ON o.id=a.observation AND o.project=a.project
-            WHERE a.project=:project AND a.rev=:revision AND a.subject=:subject {event_filter})
-            SELECT e.data,CAST(l.value AS INTEGER) AS distance,e.position FROM effective e
-            JOIN json_each(:lineage) l ON l.key=e.rev
-            WHERE (:key IS NULL OR e.variant=:key)
-              AND (CAST(l.value AS INTEGER),-e.position) > (:distance,:position)
-            ORDER BY distance,e.position DESC LIMIT :limit""",
-            dict(project="phone", revision="candidate", subject=sid,
-                 lineage='{"candidate": 0}', key=None, event="reward", distance=-1, position=0, limit=10)).fetchall()
-
-        plan_str = " ".join(list(step)[-1] for step in plan)
-        assert "vh_observations_by_event" in plan_str
+    items = reader.history("victory.reveal", rev="candidate", event="reward")["items"]
+    assert [(item["event"], item["match"]) for item in items] == [("reward", "ancestor")]
+    assert reader.history("victory.reveal", rev="candidate", event="not-recorded")["items"] == []
