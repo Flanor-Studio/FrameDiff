@@ -2,9 +2,9 @@ name: CI
 
 on:
   push:
-    branches: ["master", "gobs-*"]
+    branches: ["main", "dev", "gobs-*"]
   pull_request:
-    branches: ["master"]
+    branches: ["main", "dev"]
 
 jobs:
   test-linux:
