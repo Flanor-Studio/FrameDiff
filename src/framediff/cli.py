@@ -15,6 +15,7 @@ import sys
 from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
 
+from framediff import __version__
 from framediff.adapters import AdapterClient
 from framediff.catalog import Catalog
 from framediff.contracts import (
@@ -496,6 +497,7 @@ def create_parser() -> argparse.ArgumentParser:
         prog="framediff",
         description="FrameDiff: CLI for game evidence capture, inspection, and comparison.",
     )
+    parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose stderr output")
     parser.add_argument("--project-dir", "--project", dest="project_dir", help="Explicit project directory path")
 
@@ -609,7 +611,7 @@ def main(argv: Optional[List[str]] = None) -> None:
             from framediff.history_maintenance import restore_project
 
             print_response(CommandResponse(data=restore_project(args.archive, args.destination)))
-        elif args.command in ("map", "history", "observe", "record", "changes", "search", "neighbors", "evidence"):
+        elif args.command in ("map", "history", "observe", "record", "changes", "diff", "search", "neighbors", "evidence"):
             from framediff.history_cli import run
             from framediff.history_reader import HistoryQueryError
             from framediff.history_review import ReviewConflict

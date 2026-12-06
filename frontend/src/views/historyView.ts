@@ -181,6 +181,61 @@ function inbox(params: URLSearchParams) {
   return panel;
 }
 
+interface DiffEvidence {
+  revision: string;
+  variant_key: string;
+  frame: {ordinal: number} | null;
+  original: {url: string};
+}
+
+async function visualDiff(root: HTMLElement, scope: URLSearchParams) {
+  const query = new URLSearchParams({project:scope.get("project")!, head:scope.get("rev")!});
+  if (scope.has("variant")) query.set("variant", scope.get("variant")!);
+  const status = element("p");
+  status.setAttribute("role", "status");
+  const rows = element("ul", "", "history-items");
+  let checked = 0;
+  let changed = 0;
+  const more = button("Load more comparisons", () => { void load(); });
+  root.append(status, rows, more);
+
+  async function load() {
+    more.disabled = true;
+    status.textContent = "Checking stored observations…";
+    try {
+      const result = await read<{items: {
+        label: string; status: string; reason?: string; address: string;
+        candidate: DiffEvidence; baseline: DiffEvidence | null;
+      }[]; next_cursor: string | null; checked: number}>("query/diff?" + query);
+      for (const item of result.items) {
+        const row = element("li");
+        const link = anchor("", item.address);
+        for (const evidence of [item.baseline, item.candidate]) {
+          if (!evidence) continue;
+          const img = element("img");
+          img.src = evidence.original.url + "&frame=" + (evidence.frame?.ordinal ?? 0);
+          img.alt = evidence.revision;
+          img.loading = "lazy";
+          link.append(img);
+        }
+        link.append(element("span", item.label));
+        row.append(link, element("small", [readable(item.status), item.candidate.variant_key, item.reason]
+          .filter(Boolean).join(" · ")));
+        rows.append(row);
+        if (item.status === "changed") changed += 1;
+      }
+      checked += result.checked;
+      status.textContent = checked ? `${changed} changed · ${checked} checked` : "No recorded observations for this selection.";
+      more.hidden = !result.next_cursor;
+      if (result.next_cursor) query.set("cursor", result.next_cursor);
+    } catch (error) {
+      status.textContent = String(error);
+      more.textContent = "Retry";
+    } finally { more.disabled = false; }
+  }
+  await load();
+}
+
 export async function renderHistoryView(root: HTMLElement, params: URLSearchParams) {
   try {
     const projects = await read<Project[]>("projects");
@@ -197,25 +252,30 @@ export async function renderHistoryView(root: HTMLElement, params: URLSearchPara
     if (!project) throw Error("Unknown project");
     const name = project.name;
     const requestedRev = params.get("rev") || project.revisions[0];
-    const query = new URLSearchParams({project: project.id, rev: requestedRev});
-    if (params.has("variant")) query.set("variant", params.get("variant")!);
-    const map = await read<{revision: string; subjects: Subject[]}>("map?" + query);
     const scope = new URLSearchParams(params);
     scope.set("project", project.id);
-    scope.set("rev", map.revision);
+    scope.set("rev", requestedRev);
     const selectedRef = project.refs.find(r => r.name === requestedRev && r.kind === "branch");
     if (selectedRef) scope.set("reviewBranch", selectedRef.name);
     const reset = {obs: null, frame: null, pair: null, crop: null};
     const navigate = (changes: Params) => { location.hash = url(scope, changes); };
     const bar = element("div", "", "history-tools");
     bar.append(select("Project", projects.map(p => [p.id,p.name]), project.id,
-      v => { location.hash = url(new URLSearchParams(), {project: v}); }),
+      v => { location.hash = url(new URLSearchParams(), {project: v, mode:params.get("mode")}); }),
       select("Revision", [...project.revisions.map(r => [r,r] as [string,string]),
         ...project.refs.map(r => [r.name, r.kind + " · " + r.name] as [string,string])], requestedRev,
         rev => navigate({...reset, rev, reviewBranch:project.refs.find(r => r.name === rev && r.kind === "branch")?.name ?? null})),
       select("Variant", [["","All observed variants"], ...project.variants.map(v => [v,v] as [string,string])],
         params.get("variant") ?? "", v => navigate({...reset, variant: v})));
     root.append(bar);
+    if (params.get("mode") === "diff") {
+      await visualDiff(root, scope);
+      return;
+    }
+    const query = new URLSearchParams({project: project.id, rev: requestedRev});
+    if (params.has("variant")) query.set("variant", params.get("variant")!);
+    const map = await read<{revision: string; subjects: Subject[]}>("map?" + query);
+    scope.set("rev", map.revision);
     await reviewQueue(root, scope, project);
     let selected: Subject | undefined;
     if (params.has("subject")) {

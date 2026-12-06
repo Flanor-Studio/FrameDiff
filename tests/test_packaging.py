@@ -2,10 +2,16 @@
 
 from pathlib import Path
 import framediff
+import pytest
+
+from framediff.cli import create_parser
 
 
-def test_version_metadata():
-    assert framediff.__version__ == "0.9.0"
+def test_version_metadata(capsys):
+    with pytest.raises(SystemExit) as exit:
+        create_parser().parse_args(["--version"])
+    assert exit.value.code == 0
+    assert capsys.readouterr().out == f"framediff {framediff.__version__}\n"
 
 
 def test_license_and_notices_exist():
@@ -26,7 +32,7 @@ def test_release_documentation_exist():
     compatibility = root / "COMPATIBILITY.md"
 
     assert changelog.is_file(), "CHANGELOG.md must exist"
-    assert "0.2.0" in changelog.read_text(encoding="utf-8")
+    assert f"## [{framediff.__version__}]" in changelog.read_text(encoding="utf-8")
 
     assert compatibility.is_file(), "COMPATIBILITY.md must exist"
     assert "Compatibility Policy" in compatibility.read_text(encoding="utf-8")

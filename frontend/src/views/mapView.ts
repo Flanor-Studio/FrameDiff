@@ -1,7 +1,7 @@
 import { identifier } from "../ui";
 import { ApiError, getReplay } from "../api";
 import { renderHistoryView } from "./historyView";
-import { anchor, button, element } from "./historyUi";
+import { anchor, button, element, url } from "./historyUi";
 import { recordedRoutes } from "./recordedRoutes";
 
 export async function renderMapView(parent: HTMLElement, params: URLSearchParams) {
@@ -10,14 +10,16 @@ export async function renderMapView(parent: HTMLElement, params: URLSearchParams
   nav.setAttribute("aria-label", "Visual map views");
   const routes = anchor("Recorded routes", "#/map?mode=routes");
   const history = anchor("Visual history", "#/map?mode=history");
-  nav.append(routes, history);
+  const diff = anchor("Visual diff", url(new URLSearchParams(), {mode:"diff", project:params.get("project"),
+    rev:params.get("rev"), variant:params.get("variant")}));
+  nav.append(routes, history, diff);
   root.append(element("h1", "Visual map"), nav);
   parent.replaceChildren(root);
 
   const mode = params.get("mode");
   const showHistory = () => {
     routes.removeAttribute("aria-current");
-    history.setAttribute("aria-current", "page");
+    (mode === "diff" ? diff : history).setAttribute("aria-current", "page");
     return renderHistoryView(root, params);
   };
   if (mode !== "routes" && params.size) return showHistory();

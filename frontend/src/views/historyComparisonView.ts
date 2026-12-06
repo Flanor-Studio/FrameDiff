@@ -204,13 +204,15 @@ export async function comparisonPanel(root: HTMLElement, scope: URLSearchParams,
   const form = element("form", "", "history-tools");
   const mode = element("select");
   mode.setAttribute("aria-label", "Comparison mode");
-  for (const [v, text] of [["pair","Revision pair"], ["merge_base","Against merge base"], ["approved","Against approved evidence"]]) {
+  for (const [v, text] of [["previous","Previous recorded version"], ["pair","Revision pair"],
+    ["merge_base","Against merge base"], ["approved","Against approved evidence"]]) {
     mode.add(new Option(text, v));
   }
-  mode.value = scope.get("compare") || "pair";
+  mode.value = scope.get("compare") || "previous";
   const base = element("select");
   base.setAttribute("aria-label", "Comparison target");
   const updateTargets = () => {
+    base.hidden = mode.value === "previous";
     const refs = mode.value === "approved" ? project.refs.filter(r => r.kind === "branch") : project.refs;
     const options = refs.map(r => [r.name, `${r.kind} · ${r.name}`]);
     if (mode.value !== "approved") options.push(...project.revisions.filter(r => r !== head).map(r => [r,r]));
@@ -223,16 +225,17 @@ export async function comparisonPanel(root: HTMLElement, scope: URLSearchParams,
   form.append(mode, base, submit);
   form.onsubmit = event => {
     event.preventDefault();
-    if (base.value) location.hash = url(scope, {compare:mode.value, against:base.value, pixelView:null, pair:null});
+    if (base.hidden || base.value) location.hash = url(scope, {compare:mode.value,
+      against:base.hidden ? null : base.value, pixelView:null, pair:null});
   };
   panel.append(form);
-  if (!scope.has("compare") || !scope.has("against")) return;
-  const target = scope.get("against")!;
+  const modeValue = scope.get("compare");
+  const target = scope.get("against");
+  if (!modeValue || (modeValue !== "previous" && !target)) return;
   const pixelView = scope.get("pixelView") || "pair";
   const crop = pixelView === "crop";
-  const modeValue = scope.get("compare")!;
-  const query = new URLSearchParams({project:project.id, head, subject:subject.id, mode:modeValue,
-    [modeValue === "approved" ? "branch" : "base"]:target, crop:String(crop)});
+  const query = new URLSearchParams({project:project.id, head, subject:subject.id, mode:modeValue, crop:String(crop)});
+  if (target) query.set(modeValue === "approved" ? "branch" : "base", target);
   if (scope.has("variant")) query.set("variant", scope.get("variant")!);
   if (observation?.revision === head && subject.history.some(o => o.id === observation.id) &&
       (!scope.has("variant") || scope.get("variant") === observation.variant_key)) {

@@ -7,7 +7,7 @@ import json
 from .history import ancestors
 from .history_media import variant_key
 from .history_query import permalink
-from .history_reader import effective_rows, find_subject, HistoryQueryError
+from .history_reader import effective_rows, find_subject, HistoryQueryError, revision_context
 
 
 def _revision(revisions, refs, selector):
@@ -130,7 +130,7 @@ def _first_changes(conn, project, project_id, subject, revisions, head, baseline
 
 def compare_revisions(history, subject, head, *, base=None, mode="pair", variant=None, branch=None,
                       head_observation=None, _conn=None, _revisions=None):
-    if mode not in ("pair", "merge_base", "approved"):
+    if mode not in ("pair", "merge_base", "approved", "previous"):
         raise ValueError("Unknown revision comparison mode")
     if mode == "approved" and not branch:
         raise ValueError("An approved comparison requires a reference branch")
@@ -142,12 +142,16 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
     with nullcontext(_conn) if _conn else history.catalog._get_connection() as conn:
         if not _conn:
             conn.execute("BEGIN")
-        revisions = _revisions or {r: json.loads(data) for r, data in conn.execute(
-            "SELECT rev,data FROM vh_revisions WHERE project=?", (project,))}
-        refs = dict(conn.execute("SELECT name,rev FROM vh_refs WHERE project=?", (project,)))
-        head_rev = _revision(revisions, refs, head)
-        base_rev = _revision(revisions, refs, base) if mode != "approved" else None
-        project_id = conn.execute("SELECT id FROM vh_projects WHERE project=?", (project,)).fetchone()[0]
+        if mode == "previous" and _revisions is None:
+            project_id, head_rev, revisions, _ = revision_context(history, conn, head)
+            base_rev = None
+        else:
+            revisions = _revisions or {r: json.loads(data) for r, data in conn.execute(
+                "SELECT rev,data FROM vh_revisions WHERE project=?", (project,))}
+            refs = dict(conn.execute("SELECT name,rev FROM vh_refs WHERE project=?", (project,)))
+            head_rev = head if mode == "previous" else _revision(revisions, refs, head)
+            base_rev = _revision(revisions, refs, base) if mode in ("pair", "merge_base") else None
+            project_id = conn.execute("SELECT id FROM vh_projects WHERE project=?", (project,)).fetchone()[0]
         try:
             subject_id = find_subject(conn, project, head_rev, subject)["id"]
         except HistoryQueryError as exc:
@@ -193,6 +197,18 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
         result["variant_key"] = key
         result["head"] = _endpoint(head_rev, after, head_line, key, head_observation)
         result["base"] = _endpoint(base_rev, before, base_line, key)
+        if mode == "previous":
+            candidate = result["head"]["exact"]
+            previous = result["head"]["nearest_ancestors"]
+            if not candidate or not previous:
+                result.update(status="missing", reason="The comparison needs a recorded candidate and an earlier observation of the same variant.")
+                return result
+            if len(previous) > 1:
+                result["base"]["nearest_ancestors"] = previous
+                result.update(status="conflict", reason="Multiple ancestors are equally close. Select a revision pair to compare.")
+                return result
+            baseline = previous[0]
+            result["base"] = _endpoint(baseline["revision"], previous, variant=key)
         if review_view and key is not None:
             reference = review_view.reference(subject_id, key)
             result["approved_reference"] = reference
@@ -211,7 +227,7 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
             result["base"] = _endpoint(base_rev, before, base_line, next(iter(base_variants)))
         left, right = result["base"]["exact"], result["head"]["exact"]
         prior = left or result["base"]["nearest_ancestor"]
-        if prior:
+        if prior and mode != "previous":
             changes = _first_changes(conn, project, project_id, subject_id, revisions, head_rev, prior)
             result["first_observed_changes"] = changes
             result["first_observed_change"] = changes[0] if len(changes) == 1 else None

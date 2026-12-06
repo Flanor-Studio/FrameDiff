@@ -55,6 +55,16 @@ To request an exact variant, pass its observed dimensions as JSON, for example `
 
 ## Compare revisions and motion
 
+Open **Visual map → Visual diff** to see what changed in a stored revision. Choose a subject to open its pixel diff or play both recorded intervals. The list compares each recorded subject and variant with its nearest recorded ancestor, skipping revisions without a matching observation. It also reports observations that lack a comparable baseline.
+
+```sh
+framediff diff
+framediff diff --head feature
+framediff diff settings --head feature
+```
+
+With no `--head`, the CLI uses the most recently indexed revision. Record the updated page or frame at a new revision linked to the earlier one through `parents` before running the diff. Follow `next_cursor` with `--cursor` to check further observations, even if a page contains zero changes. Pass a subject key to get the matching evidence and pixel diff for an individual still or frame.
+
 Choose **Compare revisions** on a subject to compare an explicit pair, use the merge base with another branch, or use a branch's approved evidence. A missing observation can still have an ancestor you can open. When the recorded graph contains more than one first observed change, each one has its own range of unsampled revisions. Record intermediate revision IDs and parents to see them in the range.
 
 ```sh

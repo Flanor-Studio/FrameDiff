@@ -55,6 +55,11 @@ def history_router(store, catalog, default_project):
                       variant: str | None = None, limit: int = DEFAULT_ITEMS, cursor: str | None = None):
         return query(project, "changes", head=head, base=base, flow=flow, variant=variant, limit=limit, cursor=cursor)
 
+    @router.get("/query/diff")
+    def query_diff(head: str | None = None, project: str | None = None, variant: str | None = None,
+                   limit: int = DEFAULT_ITEMS, cursor: str | None = None):
+        return query(project, "diff", head=head, variant=variant, limit=limit, cursor=cursor)
+
     @router.get("/query/evidence")
     def query_evidence(subject: str, project: str | None = None, rev: str | None = None, variant: str | None = None,
                        branch: str | None = None, against: str | None = None, format: str = "metadata",

@@ -1,12 +1,17 @@
 name: Release
 
 on:
+  push:
+    tags: ["v*"]
   workflow_dispatch:
     inputs:
       tag:
         description: "Release tag (e.g. v0.2.0)"
         required: true
         type: string
+
+env:
+  RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
 jobs:
   build:
@@ -15,7 +20,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
         with:
-          ref: refs/tags/${{ inputs.tag }}
+          ref: refs/tags/${{ env.RELEASE_TAG }}
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -39,8 +44,6 @@ jobs:
           python -m build
 
       - name: Validate build artifacts
-        env:
-          RELEASE_TAG: ${{ inputs.tag }}
         run: |
           python - <<'PYTHON'
           import email
@@ -68,8 +71,38 @@ jobs:
           name: release-dist
           path: dist/
 
+  github-release:
+    name: Publish GitHub release
+    if: github.event_name == 'push'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: refs/tags/${{ env.RELEASE_TAG }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: release-dist
+          path: dist/
+
+      - name: Publish the wheel and source distribution
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          awk -v heading="## [${RELEASE_TAG#v}] " '
+            index($0, heading) == 1 { found = 1; next }
+            found && /^## / { exit }
+            found { print }
+          ' CHANGELOG.md > "$RUNNER_TEMP/release-notes.md"
+          gh release create "$RELEASE_TAG" --verify-tag --title "FrameDiff $RELEASE_TAG" \
+            --notes-file "$RUNNER_TEMP/release-notes.md" dist/*.whl dist/*.tar.gz
+
   publish:
     name: Publish to PyPI (Owner Approval Required)
+    if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
     # Gated by GitHub environment protection rules (configured by repo owner)

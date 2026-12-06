@@ -45,6 +45,10 @@ def add_parsers(commands):
     changes.add_argument("--variant", help="Exact observed dimensions as a JSON object")
     changes.add_argument("--crop", action="store_true", help="Compare the common marked region at native scale")
     changes.add_argument("--flow", help="List branch changes in a named flow")
+    diff = commands.add_parser("diff", help="Compare stored visual evidence with its previous recorded version")
+    diff.add_argument("subject", nargs="?")
+    diff.add_argument("--head", help="Revision or reference (defaults to the latest indexed revision)")
+    diff.add_argument("--variant", help="Exact observed dimensions as a JSON object")
     motion = actions.add_parser("motion", help="Compare two intervals aligned by a common event or manual anchors")
     motion.add_argument("before")
     motion.add_argument("after")
@@ -74,7 +78,7 @@ def add_parsers(commands):
     review.add_argument("--reason", required=True)
     review.add_argument("--expected", nargs="*", required=True, metavar="DECISION_ID",
                         help="IDs returned by approved. Pass the flag alone when the list is empty.")
-    for command in (changes, motion, approved, queue, decision, review):
+    for command in (changes, diff, motion, approved, queue, decision, review):
         command.add_argument("--project-id")
     map_cmd = commands.add_parser("map", help="Resolve the visual map at a revision")
     for parser in (map_cmd, show):
@@ -95,7 +99,7 @@ def add_parsers(commands):
     for reader in (search, neighbors, timeline):
         reader.add_argument("--rev")
         reader.add_argument("--project-id")
-    for reader in (map_cmd, search, neighbors, timeline, changes):
+    for reader in (map_cmd, search, neighbors, timeline, changes, diff):
         reader.add_argument("--limit", type=int)
         reader.add_argument("--cursor")
     from .history_previews import FORMATS, MAX_BYTES
@@ -255,9 +259,15 @@ def run(args, config, store, catalog):
         if getattr(args, "full", False):
             return resolve(history, args.rev, args.variant, getattr(args, "subject", None), getattr(args, "branch", None))
         return reader.map(rev=args.rev, variant=args.variant, flow=args.flow, **page)
-    if args.command == "changes":
+    if args.command in ("changes", "diff"):
         from .history_pixels import compare_with_pixels
 
+        if args.command == "diff":
+            if not args.subject:
+                return reader.diff(head=args.head, variant=args.variant, **page)
+            if args.limit is not None or args.cursor is not None:
+                raise HistoryQueryError("invalid_query", "Pagination requires a diff without a subject")
+            return compare_with_pixels(history, args.subject, args.head, mode="previous", variant=args.variant)
         if not args.subject:
             if args.base is None or args.head_observation or args.crop:
                 raise HistoryQueryError("invalid_query", "A branch change list requires --base and --head")

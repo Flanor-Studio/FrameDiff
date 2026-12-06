@@ -317,6 +317,41 @@ class HistoryClient:
             return dict(schema_version=1, project_id=pid, revision=revision, base_revision=base_revision,
                         **page.pack(items))
 
+    def diff(self, *, head=None, variant=None, limit=DEFAULT_ITEMS, cursor=None):
+        from .history_compare import compare_revisions
+
+        variant = normalize_variant(variant)
+        key = variant_key(variant) if variant is not None else None
+        project = self._history.project
+        with self._read(head) as (conn, (pid, revision, revisions, _)):
+            page = Page(conn, project, ["diff", revision, key], limit, cursor)
+            if page.after and any(not isinstance(value, str) for value in page.after):
+                raise HistoryQueryError("invalid_cursor", "Invalid diff cursor positions")
+            candidates = conn.execute("""SELECT s.id,o.variant,json_extract(s.data,'$.label') AS label
+                FROM vh_observations o LEFT JOIN vh_assignments a
+                    ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
+                JOIN vh_subjects s ON s.project=o.project AND s.rev=o.rev AND s.id=coalesce(a.subject,o.subject)
+                WHERE o.project=? AND o.rev=? AND (? IS NULL OR o.variant=?)
+                    AND (s.id,o.variant)>(?,?)
+                GROUP BY s.id,o.variant ORDER BY s.id,o.variant LIMIT ?""",
+                (project, revision, key, key, *(page.after or ["", ""]), limit + 1)).fetchall()
+            result = page.pack([([row["id"], row["variant"]], row) for row in candidates])
+            items = []
+            for sid, candidate_variant, label in result["items"]:
+                comparison = compare_revisions(self._history, sid, revision, mode="previous", variant=candidate_variant,
+                                               _conn=conn, _revisions=revisions)
+                if comparison["status"] == "unchanged":
+                    continue
+                baseline, candidate = comparison["base"]["exact"], comparison["head"]["exact"]
+                address = candidate["address"] + "&" + urlencode(dict(
+                    compare="previous", variant=candidate_variant, pixelView="diff"))
+                items.append(dict(
+                    subject=sid, label=label, status=comparison["status"], reason=comparison.get("reason"),
+                    baseline=compact_observation(pid, baseline["revision"], sid, baseline) if baseline else None,
+                    candidate=compact_observation(pid, revision, sid, candidate), address=address))
+            return dict(schema_version=1, project_id=pid, revision=revision, **dict(
+                result, items=items, checked=len(result["items"])))
+
     def evidence(self, subject, **options):
         from .history_previews import evidence
         return evidence(self._history, subject, **options)

@@ -107,6 +107,58 @@ def test_rest_cli_sdk_parity(reader, tmp_path):
     assert json.loads(cli.stdout)["data"] == expected
 
 
+def test_diff_uses_previous_recorded_variant_and_opens_pixel_diff(tmp_path):
+    (tmp_path / "observer.json").write_text('{"project_id":"diff-demo"}')
+    client = HistoryClient(tmp_path)
+    original = Image.new("RGB", (16, 16))
+    original.save(tmp_path / "base.png")
+    original.paste("red", (0, 0, 4, 4))
+    original.save(tmp_path / "red.png")
+
+    def observe(file, locale):
+        return dict(subject="settings", file=file, variant={"locale": locale})
+
+    def apply(**kwargs):
+        return client._history.apply(Submission(**kwargs), tmp_path)
+
+    apply(revision="release", subjects=[dict(key="settings", kind="screen")], observations=[
+        observe("base.png", "en"), observe("base.png", "fa"),
+    ])
+    apply(revision="gap", parents=["release"], observations=[observe("base.png", "fa")])
+    apply(revision="updated", parents=["gap"], branch="main", observations=[
+        observe("red.png", "en"), observe("base.png", "fa"), observe("base.png", "de"),
+    ])
+    first = client.diff(limit=1)
+    assert first["items"][0]["status"] == "missing"
+    second = client.diff(limit=1, cursor=first["next_cursor"])
+    third = client.diff(limit=1, cursor=second["next_cursor"])
+    assert third["checked"] == 1 and third["items"] == [] and third["next_cursor"] is None
+    expected = client.diff()
+    _, changed = expected["items"]
+    assert changed["status"] == "changed" and changed["baseline"]["revision"] == "release"
+    assert changed["candidate"]["revision"] == "updated" and "pixelView=diff" in changed["address"]
+
+    command = [sys.executable, "-m", "framediff.cli", "--project", str(tmp_path), "diff"]
+    cli = subprocess.run(command, check=True, capture_output=True)
+    assert json.loads(cli.stdout)["data"] == expected
+
+    from fastapi.testclient import TestClient
+    from framediff.server import create_app
+
+    with TestClient(create_app(tmp_path), base_url="http://localhost") as http:
+        assert http.get("/api/v1/history/query/diff", params={"head": "main"}).json() == expected
+        comparison = http.get("/api/v1/history/compare", params={
+            "head": "updated", "mode": "previous", "subject": changed["subject"],
+            "variant": changed["candidate"]["variant_key"], "head_observation": changed["candidate"]["id"],
+        }).json()
+        assert comparison["pixels"]["changed_pixels"] == 16
+        pixels = http.get(comparison["pixels"]["visuals"]["diff"])
+        assert Image.open(BytesIO(pixels.content)).getbbox() == (0, 0, 4, 4)
+    cli = subprocess.run([*command, "settings", "--variant", changed["candidate"]["variant_key"]],
+                         check=True, capture_output=True)
+    assert json.loads(cli.stdout)["data"] == comparison
+
+
 def test_review_still_reports_policy_and_writes_one_bounded_comparison(tmp_path):
     (tmp_path / "observer.json").write_text('{"project_id":"review"}')
     client = HistoryClient(tmp_path)

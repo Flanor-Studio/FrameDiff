@@ -92,6 +92,10 @@ def test_merge_base_and_parallel_first_observed_changes(history):
     criss_cross = compare_revisions(history, "results", "other-join", base="join", mode="merge_base")
     assert criss_cross["status"] == "conflict"
     assert criss_cross["merge_bases"] == ["left", "right"]
+    screen(history, "observed-join", ["left", "right"], 75, map_parent="left")
+    previous = compare_revisions(history, "results", "observed-join", mode="previous")
+    assert previous["status"] == "conflict"
+    assert {obs["revision"] for obs in previous["base"]["nearest_ancestors"]} == {"left", "right"}
 
 
 def test_different_viewports_and_exact_variant_gap(history):

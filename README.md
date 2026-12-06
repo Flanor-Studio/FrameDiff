@@ -14,4 +14,4 @@ framediff ui
 
 The Inspector listens on localhost. Set `artifact_dir` in `observer.json` to choose where FrameDiff keeps its recordings and index.
 
-[Visual history](docs/visual-history.md) · [Playable replay](docs/playable-replay.md)
+[Visual history](docs/visual-history.md) · [Playable replay](docs/playable-replay.md) · [Changelog](CHANGELOG.md)
