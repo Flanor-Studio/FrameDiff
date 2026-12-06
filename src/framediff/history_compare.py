@@ -63,6 +63,10 @@ def _scope(obs):
     return (media["width"], media["height"], obs["variant_key"], obs.get("region"), "end_ms" in obs)
 
 
+def review_scope(obs):
+    return _scope(obs), obs.get("event"), obs.get("occurrence")
+
+
 def _first_changes(conn, project, project_id, subject, revisions, head, baseline):
     """Return earliest changed samples under DAG ancestry, preserving incomparable branch results."""
     base = baseline["revision"]
@@ -129,11 +133,13 @@ def _first_changes(conn, project, project_id, subject, revisions, head, baseline
 
 
 def compare_revisions(history, subject, head, *, base=None, mode="pair", variant=None, branch=None,
-                      head_observation=None, _conn=None, _revisions=None):
+                      head_observation=None, base_observation=None, _conn=None, _revisions=None):
     if mode not in ("pair", "merge_base", "approved", "previous"):
         raise ValueError("Unknown revision comparison mode")
     if mode == "approved" and not branch:
         raise ValueError("An approved comparison requires a reference branch")
+    if base_observation and mode != "pair":
+        raise ValueError("A pinned baseline requires an explicit revision pair")
     if isinstance(variant, str):
         variant = json.loads(variant)
     if variant is not None and not isinstance(variant, dict):
@@ -176,6 +182,8 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
             base_rev = bases[0]
         base_line = ancestors(revisions, [base_rev]) if base_rev else {}
         before = _observations(conn, project, base_rev, subject_id, base_line, project_id) if base_rev else []
+        if base_observation and not any(o["id"] == base_observation and o["revision"] == base_rev for o in before):
+            raise ValueError("Baseline observation does not belong to the selected revision and subject")
         review_view = None
         if mode == "approved":
             from .history_review import BranchView
@@ -196,7 +204,7 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
             key = next(iter(options), None)
         result["variant_key"] = key
         result["head"] = _endpoint(head_rev, after, head_line, key, head_observation)
-        result["base"] = _endpoint(base_rev, before, base_line, key)
+        result["base"] = _endpoint(base_rev, before, base_line, key, base_observation)
         if mode == "previous":
             candidate = result["head"]["exact"]
             previous = result["head"]["nearest_ancestors"]

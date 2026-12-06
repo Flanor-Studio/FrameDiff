@@ -143,15 +143,12 @@ export async function renderCompareView(container: HTMLElement, initialParams: U
     container.innerHTML = `
       <div class="container">
         <!-- Header -->
-        <div style="margin-bottom: 20px;">
-          <h1 style="font-size: 20px; font-weight: 700; margin-bottom: 4px;">Capture Comparison</h1>
-          <p style="color: var(--text-muted); font-size: 13px;">
-            Align two captures by gameplay event, simulation tick, or timestamp to inspect visual differences and verify regressions.
-          </p>
-        </div>
+        <header class="workspace-heading"><h1>Capture Comparison</h1></header>
 
         <!-- Capture Selectors and Alignment Toolbar -->
-        <div class="card" style="margin-bottom: 20px; padding: 16px;">
+        <details class="compare-setup" ${metadata ? "" : "open"}>
+          <summary>${metadata ? "Edit alignment and captures" : "Captures and alignment"}</summary>
+          <div class="compare-setup-fields">
           <div style="display: flex; gap: 16px; flex-wrap: wrap; margin-bottom: 16px;">
             <div style="flex: 1 1 240px;">
               <label for="before-select" style="font-size: 12px; font-weight: 600; display: block; margin-bottom: 4px;">Before (Baseline) Capture</label>
@@ -247,7 +244,8 @@ export async function renderCompareView(container: HTMLElement, initialParams: U
           `
               : ""
           }
-        </div>
+          </div>
+        </details>
 
         <!-- Comparison Results Area -->
         ${
@@ -255,7 +253,9 @@ export async function renderCompareView(container: HTMLElement, initialParams: U
             ? `
           <div style="display: flex; flex-direction: column; gap: 20px;">
             <!-- Alignment Metadata Bar -->
-            <div class="card" style="padding: 10px 16px; font-size: 12px; display: flex; gap: 20px; flex-wrap: wrap; background: var(--bg-surface-alt);">
+            <div class="compare-context">
+              <a href="#/captures/${encodeURIComponent(beforeId)}">Baseline · ${html(beforeCap?.build?.slice(0, 8) ?? beforeCap?.scenario ?? beforeId)}</a>
+              <a href="#/captures/${encodeURIComponent(afterId)}">Candidate · ${html(afterCap?.build?.slice(0, 8) ?? afterCap?.scenario ?? afterId)}</a>
               <div><strong>Alignment Basis:</strong> <code>${html(metadata.alignment_basis)}</code></div>
               <div><strong>Before decoded frame</strong> <code>${html(metadata.before_timestamp_ms)}ms</code></div>
               <div><strong>After decoded frame</strong> <code>${html(metadata.after_timestamp_ms)}ms</code></div>

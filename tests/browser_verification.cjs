@@ -507,7 +507,7 @@ async function verifyRecordedRoutes(page, projectDir, framediff) {
   console.log('[Browser Verification] Recorded routes, keyboard navigation, replay links, fallbacks and playback passed.');
 }
 
-async function verifyVisualHistory(page, projectDir, framediff) {
+async function verifyVisualHistory(page, projectDir, framediff, screenshotsDir) {
   const cli = projectCli(projectDir, framediff);
   for (const name of ['release', 'candidate']) {
     cli('history', 'apply', path.join(__dirname, 'fixtures', 'visual-history', name + '.json'));
@@ -585,6 +585,37 @@ async function verifyVisualHistory(page, projectDir, framediff) {
   const approved = cli('history', 'approved', 'main', 'game', '--variant', feature.observation.variant_key);
   if (approved.reference.id !== mainApproval.id) throw Error('Feature approval changed the main reference');
   console.log('[Browser Verification] Approved comparison, native diff, branch review and immutable decision links passed.');
+  await page.setViewport(390, 844, true);
+  const reviewParams = new URLSearchParams({branch:'feature', rev:feature.observation.revision,
+    obs:feature.observation.id, baseObs:base.observation.id});
+  await page.eval(`location.hash = ${JSON.stringify('#/review?' + reviewParams)}`);
+  await page.until("document.querySelector('.review-evidence img')?.naturalWidth === 96");
+  await page.until("document.querySelector('.review-diff img')");
+  await page.eval("document.querySelector('.review-diff').open = true");
+  await page.until("document.querySelector('.review-diff img')?.naturalWidth > 0");
+  await page.eval("document.querySelector('.review-evidence button[title^=Show]').click()");
+  await page.until("document.querySelector('.review-media.media-native')");
+  await page.send('Page.reload');
+  await page.until("document.querySelectorAll('.review-evidence figure').length === 2");
+  await page.until("document.querySelector('.review-info')?.open === false");
+  if (!await page.eval("[...document.querySelectorAll('.review-media figure')].every(figure => figure.getBoundingClientRect().right <= innerWidth)")) {
+    throw Error('Review media overflowed the phone viewport');
+  }
+  await page.screenshot(path.join(screenshotsDir, '06_mobile_review.png'));
+  await page.setViewport(1440, 900, false);
+  await page.send('Page.reload');
+  await page.until("document.querySelector('.review-info')?.open === true");
+  await page.screenshot(path.join(screenshotsDir, '07_desktop_review.png'));
+  console.log('[Browser Verification] Review reopened a pinned pair and displayed native diff regions.');
+
+  const repeat = cli('observe', 'game', '--rev', feature.observation.revision, '--run', 'review-repeat',
+    '--file', path.join(__dirname, 'fixtures', 'visual-history', 'game.png')).observations[0];
+  const featureApproval = cli('history', 'approved', 'feature', 'game', '--variant', feature.observation.variant_key);
+  cli('history', 'review', 'feature', feature.observation.revision, 'request_changes', repeat,
+    '--reviewer', 'Feature reviewer', '--reason', 'Recheck the evidence', '--expected', featureApproval.reference.id);
+  await page.eval("location.hash = '#/review?branch=feature'");
+  await page.until(`new URLSearchParams(location.hash.split('?')[1]).get('obs') === ${JSON.stringify(repeat)}`);
+  await page.until("document.querySelector('.review-info')?.textContent.includes('request changes')");
 
   function submitMotion(revision, parent, firstBright, subjects = []) {
     const video = path.join(projectDir, revision + '.mp4');
@@ -674,6 +705,13 @@ async function main() {
     // Wait for real captures to load
     await page.until("document.querySelectorAll('table.data-table tbody tr').length >= 3");
     console.log('[Browser Verification] Discovered real captures in browser list.');
+
+    for (const [value, background] of [['light', 'rgb(247, 246, 244)'], ['dark', 'rgb(23, 22, 24)']]) {
+      await page.send('Emulation.setEmulatedMedia', {features: [{name: 'prefers-color-scheme', value}]});
+      await page.until(`matchMedia('(prefers-color-scheme: ${value})').matches &&
+        getComputedStyle(document.body).backgroundColor === ${JSON.stringify(background)}`);
+    }
+    console.log('[Browser Verification] Inspector followed both system appearance preferences.');
 
     // Screenshot 1: Desktop Captures List
     const ss1 = path.join(screenshotsDir, '01_desktop_captures_list.png');
@@ -766,7 +804,7 @@ async function main() {
 
     if (createdTempProject) {
       await verifyRecordedRoutes(page, projectDir, gobsCmd);
-      await verifyVisualHistory(page, projectDir, gobsCmd);
+      await verifyVisualHistory(page, projectDir, gobsCmd, screenshotsDir);
     }
     console.log('[Browser Verification] All browser journey checks completed successfully!');
   } finally {

@@ -11,10 +11,7 @@ export function renderActivityView(container: HTMLElement) {
     <div class="container">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px;">
         <div>
-          <h1 style="font-size: 20px; font-weight: 700; margin-bottom: 4px;">Activity & Operation History</h1>
-          <p style="color: var(--text-muted); font-size: 13px;">
-            Auditable log of CLI and UI derivation, inspection, and comparison operations.
-          </p>
+          <h1>Activity</h1>
         </div>
         <button id="refresh-ops-btn" class="btn">
           <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M21.5 2v6h-6M21.34 15.57a10 10 0 1 1-.57-8.38l5.67-5.67"/></svg>
@@ -23,19 +20,20 @@ export function renderActivityView(container: HTMLElement) {
       </div>
 
       <!-- Historical Provenance Notice -->
-      <div class="notice-box info" style="margin-bottom: 16px; font-size: 12px;">
-        <strong>Auditability Note:</strong> Older bundles or manual file additions retain immutable manifest metadata but lack service-layer operation logs. Interrupted operations from previous server runs are automatically reconciled.
-      </div>
+      <details class="activity-provenance">
+        <summary>Operation history coverage</summary>
+        <p>Older bundles and manually added files have manifest metadata. Operations recorded by the Inspector or CLI appear here. Interrupted operations are reconciled on restart.</p>
+      </details>
 
       <!-- Filters Toolbar -->
       <div class="card" style="margin-bottom: 16px; padding: 12px;">
         <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-          <select id="caller-filter" style="width: 140px;">
+          <select id="caller-filter" aria-label="Caller" style="width: 140px;">
             <option value="">All Callers</option>
             <option value="cli">CLI Commands</option>
             <option value="ui">UI Actions</option>
           </select>
-          <select id="status-filter" style="width: 160px;">
+          <select id="status-filter" aria-label="Operation status" style="width: 160px;">
             <option value="">All Statuses</option>
             <option value="succeeded">Succeeded</option>
             <option value="failed">Failed</option>

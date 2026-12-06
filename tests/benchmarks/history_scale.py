@@ -5,6 +5,7 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from copy import deepcopy
 import json
+import os
 from pathlib import Path
 import platform
 import sqlite3
@@ -78,7 +79,14 @@ def populate(root, subjects, observations):
 
 
 def size(root):
-    return sum(p.stat().st_size for p in root.rglob("*") if p.is_file())
+    total = 0
+    for directory, _, files in os.walk(root):
+        for name in files:
+            try:
+                total += (Path(directory) / name).stat().st_size
+            except FileNotFoundError:
+                continue
+    return total
 
 
 def measure(action, repeat):
@@ -125,6 +133,7 @@ def run(root, executable, repeat):
     results = {
         "first_process_metadata": measure(latest, 1),
         "latest_and_approved": measure(latest, repeat),
+        "review_items_page": measure(lambda: client.review_items(branch="main"), repeat),
         "history_page": measure(lambda: client.history("screen-0001", rev="main", limit=12,
                                                       cursor=at["next_cursor"]), repeat),
         "filtered_map": measure(lambda: client.map(rev="main", flow="flow-0"), repeat),
@@ -165,7 +174,7 @@ def main():
     root = config.directory.resolve()
     elapsed = populate(root, config.subjects, config.observations)
     before = size(root)
-    results = run(root, config.browser_gobs, config.repeat)
+    results = run(root, config.browser_framediff, config.repeat)
     print(json.dumps(dict(hardware=dict(platform=platform.platform(), cpu=platform.processor(),
                      python=platform.python_version(), sqlite=sqlite3.sqlite_version),
                      corpus=dict(subjects=config.subjects, observations=config.observations, shared_originals=2,

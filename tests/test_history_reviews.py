@@ -221,3 +221,106 @@ def test_merge_adopts_subject_identity_and_approval_from_other_parent(history):
     history.rebuild()
     assert approved(history, "main", reward, VARIANT)["reference"] == original
     assert history.observation(observation)["subject"] == reward
+
+
+def test_review_items_page_pins_exact_observations_and_submission(history):
+    from framediff.history_reader import HistoryClient, HistoryQueryError
+
+    before = observe(history, "a", run="before")
+    reference = change(history, "main", "a", before)
+    receipt = publish(history, "b", parents=["a"], branch="main", observations=[
+        dict(subject="game", file="game.png", run="one"),
+        dict(subject="game", file="game.png", run="two"),
+    ])
+    reader = HistoryClient.from_history(history)
+    page = reader.review_items(branch="main", limit=1, record=receipt["record"])
+    item, = page["items"]
+    assert item["baseline_decision"] == reference["id"]
+    assert item["baseline"]["id"] == before
+    assert item["comparison"] == "unchanged"
+    next_page = reader.review_items(branch="main", limit=1, record=receipt["record"], cursor=page["next_cursor"])
+    assert [item["observation"]["id"], next_page["items"][0]["observation"]["id"]] == receipt["observations"]
+    observe(history, "b", run="new")
+    with pytest.raises(HistoryQueryError, match="changed"):
+        reader.review_items(branch="main", limit=1, record=receipt["record"], cursor=page["next_cursor"])
+
+
+def test_identical_pixels_at_a_different_event_occurrence_need_review(history):
+    from framediff.history_authoring import Policy
+    from framediff.history_ci import summarize
+    from framediff.history_reader import HistoryClient
+
+    before = observe(history, "a", event="entered", occurrence=0)
+    change(history, "main", "a", before)
+    receipt = publish(history, "b", parents=["a"], branch="main", observations=[
+        dict(subject="game", file="game.png", event="entered", occurrence=1),
+    ])
+    item, = HistoryClient.from_history(history).review_items(branch="main")["items"]
+    assert item["comparison"] == "incompatible"
+    assert item["approval_gate"] == "pending"
+    result = summarize(history, receipt, {"branch": "main"}, Policy(require_review=True), [])
+    assert result["pending_review"] == 1
+    assert result["status"] == "policy_failed"
+
+
+def test_portable_annotations_keep_location_and_deduplicate(history, tmp_path):
+    from framediff.history_annotations import annotations
+    from framediff.history_pack import export_pack, import_pack
+
+    obs = observe(history, "a")
+    approval = change(history, "main", "a", obs)
+    note = Submission(revision="a", submission="note-1", annotation={
+        "observation": obs, "author": "QA", "text": "HUD edge", "region": [1, 2, 3, 4], "frame": 0,
+    })
+    saved = history.apply(note, FIXTURES)["annotation"]
+    assert history.apply(note, FIXTURES)["annotation"]["id"] == saved["id"]
+    history.apply(Submission(revision="a", annotation={
+        "observation": obs, "thread": saved["id"], "action": "reply", "author": "Dev", "text": "Confirmed",
+    }), FIXTURES)
+    with pytest.raises(ValueError, match="outside the native"):
+        history.apply(Submission(revision="a", annotation={
+            "observation": obs, "author": "QA", "text": "Invalid", "region": [96, 0, 1, 1],
+        }), FIXTURES)
+    history.rebuild()
+    pack = tmp_path / "review.pack"
+    export_pack(history, pack)
+    store = ArtifactStore(tmp_path / "receiver")
+    receiver = VisualHistory(store, Catalog(store.base_dir / "catalog.db"), "demo")
+    import_pack(receiver, pack)
+    thread = annotations(receiver, obs)
+    assert [item["action"] for item in thread] == ["note", "reply"]
+    assert thread[0]["original"] == history.observation(obs)["media"]["sha256"]
+    assert thread[0]["region"] == [1, 2, 3, 4]
+    assert approved(receiver, "main", "game", VARIANT)["reference"]["id"] == approval["id"]
+
+
+def test_exact_recurrence_mute_excludes_new_values_and_preserves_gate(history, tmp_path):
+    from PIL import Image
+    from framediff.history_reader import HistoryClient
+
+    before = observe(history, "a")
+    change(history, "main", "a", before)
+    with Image.open(FIXTURES / "game.png") as source:
+        image = source.convert("RGBA")
+    for color, name in (((255, 0, 240, 255), "one.png"), ((0, 255, 234, 255), "two.png")):
+        image.putpixel((5, 6), color)
+        image.save(tmp_path / name)
+    absolute = str(tmp_path / "one.png")
+    candidate = publish(history, "b", parents=["a"], branch="main", observations=[
+        dict(subject="game", file=absolute, run="first"),
+        dict(subject="game", file=absolute, run="repeat"),
+        dict(subject="game", file=str(tmp_path / "two.png"), run="different"),
+    ])["observations"]
+    reader = HistoryClient.from_history(history)
+    original = reader.review_items(branch="main")["items"]
+    first = original[0]["fingerprint"]
+    assert first == original[1]["fingerprint"] != original[2]["fingerprint"]
+    for action in ("mute", "unmute"):
+        history.apply(Submission(revision="b", annotation={
+            "action": action, "observation": candidate[0], "baseline": before, "fingerprint": first,
+            "author": "reviewer", "text": "Expected color pair",
+        }), tmp_path)
+        current = reader.review_items(branch="main")["items"]
+        assert [item["mute"] is not None for item in current] == [action == "mute", action == "mute", False]
+        assert all(item["approval_gate"] == "pending" for item in current)
+    assert approved(history, "main", "game", VARIANT)["reference"]["observation"] == before

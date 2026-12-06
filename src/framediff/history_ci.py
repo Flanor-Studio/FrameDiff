@@ -5,9 +5,9 @@ import json
 from pathlib import Path
 import subprocess
 
-from .history import lookup
+from .history import lookup, record_heads
 from .history_authoring import load_events, map_events
-from .history_compare import _scope, compare_revisions
+from .history_compare import compare_revisions, review_scope
 from .history_media import digest, variant_key
 from .history_guard import publication_lease
 from .history_models import Mark, Submission
@@ -69,11 +69,12 @@ def import_clips(history, session, declaration, base):
     return marks, inbox
 
 
-def summarize(history, receipt, context, policy, inbox):
+def summarize(history, receipt, context, policy, inbox, *, full=False):
     revision, branch = receipt["revision"], context["branch"]
     outcomes, pending, seen = [], 0, []
     with history.catalog._get_connection() as conn:
         conn.execute("BEGIN")
+        evaluated_heads = record_heads(conn, history.project)
         view = BranchView(conn, history.project, branch, revision)
         subjects = view.subjects
         data = conn.execute("SELECT data FROM vh_revisions WHERE project=? AND rev=?",
@@ -86,13 +87,15 @@ def summarize(history, receipt, context, policy, inbox):
                 LEFT JOIN vh_assignments a ON a.project=o.project AND a.rev=? AND a.observation=o.id
                 WHERE o.project=? AND o.id=?""", (revision, history.project, observation_id)).fetchone()
             if not row:
-                return dict(status="recording_failure", reason="A published CI original is unavailable", exit_code=2)
+                return dict(status="recording_failure", reason="A published CI original is unavailable", exit_code=2,
+                            record=receipt["record"], project=receipt["project"], revision=revision, branch=branch)
             obs, sid = json.loads(row[0]), row[1]
             variant = obs["variant"]
             seen.append((sid, json.loads(obs["variant_key"])))
             reference = view.reference(sid, obs["variant_key"])
             ref = reference["reference"]
             review = observation_review(view, sid, obs, reference)["status"]
+            baseline_id = ref["observation"] if ref else None
             if review == "approved":
                 state = "approved_change"
             elif review in ("conflict", "request_changes"):
@@ -101,20 +104,27 @@ def summarize(history, receipt, context, policy, inbox):
                 previous = conn.execute("SELECT data FROM vh_observations WHERE project=? AND id=?",
                                         (history.project, ref["observation"])).fetchone()
                 prior = json.loads(previous[0]) if previous else None
-                if not prior or _scope(prior) != _scope(obs):
+                if not prior or review_scope(prior) != review_scope(obs):
                     state = "needs_reference"
                 else:
                     state = "unchanged" if prior["visual_digest"] == obs["visual_digest"] else "visual_change"
             elif known_parent:
                 comparison = compare_revisions(history, sid, revision, base=parent, variant=variant,
-                                               head_observation=observation_id)
+                                               head_observation=observation_id, _conn=conn)
                 state = {"changed": "visual_change", "unchanged": "unchanged"}.get(comparison["status"], "needs_reference")
+                base = comparison.get("base", {}).get("exact")
+                baseline_id = base["id"] if base else None
             else:
                 state = "needs_reference"
             if state != "approved_change" and not (state == "unchanged" and ref and review == "pending"):
                 pending += 1
-            outcomes.append(dict(subject=subjects[sid]["key"], observation=observation_id, status=state,
-                                 link=permalink(receipt["project"], revision, sid, observation_id)))
+            item = dict(subject=subjects[sid]["key"], observation=observation_id, status=state,
+                        link=permalink(receipt["project"], revision, sid, observation_id))
+            if full:
+                item.update(variant=variant, baseline=baseline_id, baseline_decision=ref["id"] if ref else None,
+                            reference_status=reference["status"], reference_alternatives=reference["expected"],
+                            decision_status=review)
+            outcomes.append(item)
     missing = []
     for requirement in policy.required:
         sid = lookup(subjects, requirement.subject)["id"]
@@ -124,16 +134,17 @@ def summarize(history, receipt, context, policy, inbox):
     blocked = bool(missing or (policy.fail_unmapped and inbox) or (policy.require_review and pending))
     return dict(schema_version=1, project=receipt["project"], revision=revision, branch=branch, record=receipt["record"],
                 counts={**Counter(o["status"] for o in outcomes), "unmapped_evidence": len(inbox)},
-                observations=outcomes[:30], observations_total=len(outcomes), missing_coverage=missing,
+                observations=outcomes if full else outcomes[:30], observations_total=len(outcomes), missing_coverage=missing,
+                **(dict(evaluated_heads=evaluated_heads, policy=policy.model_dump()) if full else {}),
                 pending_review=pending, exit_code=int(blocked), status="policy_failed" if blocked else "published")
 
 
-def ci(history, session, declaration, base, checkout=None):
+def ci(history, session, declaration, base, checkout=None, *, full=False):
     with publication_lease(history.media.root):
-        return _ci(history, session, declaration, base, checkout)
+        return _ci(history, session, declaration, base, checkout, full=full)
 
 
-def _ci(history, session, declaration, base, checkout=None):
+def _ci(history, session, declaration, base, checkout=None, *, full=False):
     if session.recording_error or not session.clips:
         return dict(status="recording_failure", reason=session.recording_error or "No recordings supplied", exit_code=2)
     context, ancestors = build_context(history, session, checkout)
@@ -144,4 +155,13 @@ def _ci(history, session, declaration, base, checkout=None):
     key = session.submission or "ci-" + digest([context, session.model_dump(), declaration.model_dump(exclude={"policy"})])
     sub = Submission(**context, submission=key, subjects=declaration.changes(), observations=marks, inbox=inbox)
     receipt = history.apply(sub, history.media.blobs, git_ancestors=ancestors)
-    return summarize(history, receipt, context, declaration.policy, inbox)
+    return summarize(history, receipt, context, declaration.policy, inbox, full=full)
+
+
+def submission(history, conn, record_id):
+    row = conn.execute("SELECT sequence FROM vh_records WHERE project=? AND id=?",
+                       (history.project, record_id)).fetchone()
+    if not row:
+        raise ValueError("Unknown publication record")
+    rec = history._read_record(row["sequence"])
+    return rec

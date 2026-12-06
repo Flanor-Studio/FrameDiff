@@ -157,3 +157,15 @@ def test_http_visual_review_and_derived_artifact(tmp_path):
                                  reason="Verify exact bytes", expected=[decision["id"]])
         response = client.post(prefix + "/review", params=params, json=attempted.model_dump(), headers=headers)
         assert response.status_code == 400 and "published hash" in response.json()["detail"]
+
+
+def test_changed_regions_merge_diagonal_runs_keep_native_coordinates():
+    from framediff.history_regions import changed_regions
+
+    mask = Image.new("L", (6, 4))
+    for point in [(0, 0), (1, 1), (2, 1), (2, 2), (5, 0)]:
+        mask.putpixel(point, 255)
+    assert changed_regions(mask, (4, 9), limit=1) == {
+        "total": 2, "truncated": True,
+        "items": [{"bounds": [4, 9, 3, 3], "changed_pixels": 4}],
+    }

@@ -7,12 +7,14 @@ FrameDiff is a local toolkit for capturing, browsing, and comparing game recordi
 Install FFmpeg and ffprobe, then run these commands from your game project.
 
 ```sh
-pip install 'framediff[ui]'
+pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.2.0/framediff-0.2.0-py3-none-any.whl'
 framediff ingest recording.mp4
 framediff ui
 ```
 
 The Inspector listens on localhost. Set `artifact_dir` in `observer.json` to choose where FrameDiff keeps its recordings and index.
+
+Run `framediff update` to install the latest stable [GitHub release](https://github.com/Flanor-Studio/FrameDiff/releases/latest) in your existing pip or uv tool installation. On Windows, run `python -m framediff.cli update` with the Python that runs FrameDiff so the launcher can be replaced.
 
 [Visual history](docs/visual-history.md) · [Playable replay](docs/playable-replay.md) · [Changelog](CHANGELOG.md)
 

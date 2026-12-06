@@ -1,3 +1,4 @@
+import { mediaViewport } from "./mediaViewport";
 import { anchor, element, image, mediaUrl, read, readable, select, url, write } from "./historyUi";
 import type { Observation, Project, Subject } from "./historyUi";
 
@@ -5,17 +6,18 @@ interface Side {
   revision?: string; exact: Observation | null; nearest_ancestors: Observation[];
 }
 interface Variation {
-  repeats: number; min_changed_ratio: number | null; max_changed_ratio: number | null;
+  repeats: number; observations?: string[]; min_changed_ratio: number | null; max_changed_ratio: number | null;
 }
 interface Policy {
   masks: number[][]; channel_tolerance: number; allowed_changed_ratio: number; reason: string; revision: string;
 }
 interface Pixels {
-  status: string; dimensions?: number[]; policy?: Policy; changed_pixels?: number; compared_pixels?: number;
+  status: string; dimensions?: number[]; region?: number[]; policy?: Policy;
+  regions?: {total:number; truncated:boolean; items:{bounds:number[]; changed_pixels:number}[]}; changed_pixels?: number; compared_pixels?: number;
   masked_pixels?: number; within_tolerance?: boolean; nominate_for_review?: boolean;
   visuals?: {diff: string; overlay: string}; variation?: {baseline: Variation; candidate: Variation}; reason?: string;
 }
-interface Comparison {
+export interface Comparison {
   status: string; reason?: string; base?: Side; head: Side; pixels?: Pixels;
   first_observed_changes: {revision: string; address: string; previous_revisions: string[]; unobserved_revisions: string[]}[];
   approved_reference?: { alternatives:{id:string; branch:string; observation:string; revision:string; action:string}[] };
@@ -36,16 +38,22 @@ function evidenceLink(scope: URLSearchParams, s: Observation) {
     frame:null, pair:null, crop:null, decision:null});
 }
 
-function evidenceFigure(project: Project, scope: URLSearchParams, item: Observation, label: string, crop: boolean) {
+export function evidenceFigure(project: Project, scope: URLSearchParams, item: Observation, label: string, crop: boolean) {
   const figure = element("figure");
+  const time = item.frame?.actual_ms ?? item.at_ms;
   if (item.end_ms !== undefined) {
     const video = element("video");
     video.controls = true;
     video.preload = "metadata";
-    video.src = mediaUrl(project.id, item) + `#t=${(item.at_ms ?? 0) / 1000},${item.end_ms / 1000}`;
+    const start = (time ?? 0) / 1000;
+    const end = item.end_ms / 1000;
+    video.src = mediaUrl(project.id, item) + `#t=${start},${end}`;
+    video.ontimeupdate = () => { if (video.currentTime >= end) video.pause(); };
+    video.onplay = () => { if (video.currentTime < start || video.currentTime >= end - .01) video.currentTime = start; };
     figure.append(video);
   } else figure.append(image(project.id, item, undefined, crop));
-  const caption = element("figcaption", `${label} · ${item.revision} · `);
+  const timing = time === undefined ? "" : ` · ${time.toFixed(1)}${item.end_ms === undefined ? "" : "–" + item.end_ms} ms`;
+  const caption = element("figcaption", `${label} · ${item.revision}${timing} · `);
   caption.append(anchor("Open original", evidenceLink(scope, item)));
   figure.append(caption);
   return figure;
@@ -73,7 +81,7 @@ function textField(name: string, value = "") {
   return {field, label};
 }
 
-function motionPanel(root: HTMLElement, project: Project, before: Observation, after: Observation) {
+export function motionPanel(root: HTMLElement, project: Project, before: Observation, after: Observation) {
   const form = element("form", "", "history-tools");
   const mode = element("select");
   mode.setAttribute("aria-label", "Motion alignment");
@@ -287,6 +295,7 @@ export async function comparisonPanel(root: HTMLElement, scope: URLSearchParams,
     } else pair.append(evidenceFigure(project, scope, before, "Baseline", crop && pixels?.status === "compared"),
       evidenceFigure(project, scope, after, "Candidate", crop && pixels?.status === "compared"));
     panel.append(pair);
+    mediaViewport(pair, [...pair.querySelectorAll("img")]);
     if (motion) motionPanel(panel, project, before, after);
     if (pixels) {
       if (pixels.status === "compared") {

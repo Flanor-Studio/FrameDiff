@@ -64,6 +64,16 @@ def add_parsers(commands):
     approved.add_argument("--variant", required=True)
     queue = actions.add_parser("review-queue", help="List evidence to review at a branch revision")
     queue.add_argument("branch")
+    items = actions.add_parser("review-items", help="Page the exact evidence at a branch revision")
+    items.add_argument("branch")
+    items.add_argument("--rev")
+    items.add_argument("--variant")
+    items.add_argument("--text")
+    items.add_argument("--record")
+    items.add_argument("--observation")
+    items.add_argument("--project-id")
+    items.add_argument("--limit", type=int)
+    items.add_argument("--cursor")
     for reader in (approved, queue):
         reader.add_argument("--rev")
     decision = actions.add_parser("decision", help="Read an immutable branch review decision")
@@ -235,6 +245,9 @@ def run(args, config, store, catalog):
         return reader.neighbors(args.subject, rev=args.rev, **page)
     if action == "timeline":
         return reader.history(args.subject, rev=args.rev, variant=args.variant, event=args.event, **page)
+    if action == "review-items":
+        return reader.review_items(branch=args.branch, rev=args.rev, variant=args.variant, text=args.text,
+                                   record=args.record, observation=args.observation, **page)
     if args.command == "evidence":
         if args.output and args.format != "review":
             raise HistoryQueryError("invalid_format", "--output requires --format review")

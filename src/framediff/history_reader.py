@@ -8,7 +8,7 @@ import re
 from urllib.parse import urlencode
 
 from .history import VisualHistory, ancestors, lookup
-from .history_media import digest, variant_key
+from .history_media import digest, packed, variant_key
 from .history_query import permalink
 from .history_review import BranchView
 from .store import ArtifactStore, find_project_root, load_project_config
@@ -351,6 +351,79 @@ class HistoryClient:
                     candidate=compact_observation(pid, revision, sid, candidate), address=address))
             return dict(schema_version=1, project_id=pid, revision=revision, **dict(
                 result, items=items, checked=len(result["items"])))
+
+    def review_items(self, *, branch, rev=None, variant=None, text=None, record=None, observation=None,
+                     limit=DEFAULT_ITEMS, cursor=None):
+        """Page exact observations at a branch revision before loading comparison media."""
+        from .history_compare import review_scope
+        from .history_ci import submission
+        from .history_annotations import active_mute, recurrence
+        from .history_review import BranchView, observation_review
+
+        variant = normalize_variant(variant)
+        key = variant_key(variant) if variant is not None else None
+        project = self._history.project
+        with self._read(rev or branch) as (conn, (pid, revision, _, _)):
+            try:
+                view = BranchView(conn, project, branch, revision)
+            except ValueError as exc:
+                raise HistoryQueryError("invalid_review_scope", str(exc)) from exc
+            observation_ids = None
+            if record:
+                try:
+                    published = submission(self._history, conn, record)
+                except ValueError as exc:
+                    raise HistoryQueryError("submission_not_found", str(exc)) from exc
+                if published["branch"] != branch or published["revision"] != revision:
+                    raise HistoryQueryError("invalid_review_scope", "Publication belongs to another branch or revision")
+                observation_ids = packed([item["id"] for item in published["observations"]])
+            page = Page(conn, project, ["review-items", branch, revision, key, text, record, observation], limit, cursor)
+            if page.after and (type(page.after[0]) is not int or page.after[1] != ""):
+                raise HistoryQueryError("invalid_cursor", "Invalid review cursor position")
+            rows = conn.execute("""SELECT o.rowid AS position,o.data,s.id,s.key,
+                    json_extract(s.data,'$.label') AS label, json_extract(s.data,'$.flow') AS flow
+                FROM vh_observations o LEFT JOIN vh_assignments a
+                    ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
+                JOIN vh_subjects s ON s.project=o.project AND s.rev=o.rev AND s.id=coalesce(a.subject,o.subject)
+                WHERE o.project=? AND o.rev=? AND (? IS NULL OR o.variant=?)
+                    AND (? IS NULL OR instr(lower(s.key || ' ' || json_extract(s.data,'$.label')),lower(?))>0)
+                    AND (? IS NULL OR o.id IN (SELECT value FROM json_each(?)))
+                    AND (? IS NULL OR o.id=?)
+                    AND o.rowid>?
+                ORDER BY o.rowid LIMIT ?""", (project, revision, key, key, text, text,
+                                              observation_ids, observation_ids, observation, observation,
+                                              page.after[0] if page.after else 0, limit + 1))
+            items = []
+            for row in rows:
+                obs = json.loads(row["data"])
+                subject = row["id"]
+                reference = view.reference(subject, obs["variant_key"])
+                approved = reference["reference"]
+                baseline = None
+                if approved:
+                    saved = conn.execute("SELECT data FROM vh_observations WHERE project=? AND id=?",
+                                         (project, approved["observation"])).fetchone()
+                    if saved:
+                        baseline = json.loads(saved[0])
+                raw = "missing_reference"
+                if reference["status"] == "conflict":
+                    raw = "reference_conflict"
+                elif baseline:
+                    if review_scope(obs) != review_scope(baseline):
+                        raw = "incompatible"
+                    else:
+                        raw = "unchanged" if obs["visual_digest"] == baseline["visual_digest"] else "changed"
+                state = observation_review(view, subject, obs, reference)
+                fingerprint = recurrence(conn, project, revision, subject, baseline, obs) if raw == "changed" else None
+                items.append(([row["position"], ""], dict(
+                    subject=subject, key=row["key"], label=row["label"], flow=row["flow"],
+                    observation=compact_observation(pid, revision, subject, obs), comparison=raw,
+                    baseline=compact_observation(pid, baseline["revision"], baseline["subject"], baseline) if baseline else None,
+                    baseline_decision=approved["id"] if approved else None, fingerprint=fingerprint,
+                    approval_gate="satisfied" if state["status"] == "approved" or (
+                        state["status"] == "pending" and raw == "unchanged") else "pending",
+                    mute=active_mute(conn, project, fingerprint) if fingerprint else None, **state)))
+            return dict(schema_version=1, project_id=pid, branch=branch, revision=revision, record=record, **page.pack(items))
 
     def evidence(self, subject, **options):
         from .history_previews import evidence

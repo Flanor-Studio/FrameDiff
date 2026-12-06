@@ -89,13 +89,13 @@ def _pixel_delta(base, head, mask, tolerance):
     return delta, changed.histogram()[255]
 
 
-def _repeat_variation(history, conn, obs, subject, image, mask, tolerance, compared, crop):
+def _repeat_variation(history, conn, obs, subject, image, mask, tolerance, compared, crop, *, links=False):
     # A repeat must be an independent run on the same revision and build/variant.
     rows = conn.execute("""SELECT o.data FROM vh_observations o LEFT JOIN vh_assignments a
         ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
         WHERE o.project=? AND o.rev=? AND o.variant=? AND coalesce(a.subject,o.subject)=?
         ORDER BY o.rowid DESC""", (history.project, obs["revision"], obs["variant_key"], subject))
-    ratios, seen = [], {obs["run"]}
+    ratios, samples, seen = [], [], {obs["run"]}
     build_fields = ("build", "build_version", "build_identity", "commit", "dirty_digest", "content_digest")
     producer = obs.get("producer_manifest", {})
     for row in rows:
@@ -114,14 +114,15 @@ def _repeat_variation(history, conn, obs, subject, image, mask, tolerance, compa
             continue
         _, count = _pixel_delta(image, other, mask, tolerance)
         ratios.append(count / compared)
+        samples.append(candidate["id"])
         seen.add(candidate["run"])
         if len(ratios) == 8:
             break
     return dict(repeats=len(ratios), min_changed_ratio=min(ratios, default=None),
-                max_changed_ratio=max(ratios, default=None))
+                max_changed_ratio=max(ratios, default=None), **({"observations": samples} if links else {}))
 
 
-def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=False, *, diagnostics=True):
+def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=False, *, diagnostics=True, regions=False):
     """Compare original frames in a shared native coordinate space."""
     if not baseline or not candidate:
         return {"status": "missing_evidence"}
@@ -168,12 +169,24 @@ def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=F
     overlay = _save_visual(history, key, "overlay", Image.blend(old, new, 0.5))
     diff_image = delta.point(lambda v: 0 if v <= tolerance else max(48, v))
     diff = _save_visual(history, key, "diff", diff_image)
+    if regions:
+        from .history_regions import changed_regions
+
+        cached = pixel_artifact(history, digest([*key, "regions-v1"])).with_suffix(".json")
+        if cached.is_file() and not cached.is_symlink():
+            result["regions"] = json.loads(cached.read_text(encoding="utf-8"))
+        else:
+            result["regions"] = changed_regions(diff_image.point([0] + [255] * 255), (x, y))
+            with tempfile.TemporaryDirectory(dir=cached.parent) as stage:
+                tmp = Path(stage) / "regions.json"
+                tmp.write_text(packed(result["regions"]), encoding="utf-8")
+                os.replace(tmp, cached)
     return dict(result, visuals=dict(overlay=overlay, diff=diff),
-                variation={side: _repeat_variation(history, conn, item, subject, frame, mask, tolerance, compared, crop)
+                variation={side: _repeat_variation(history, conn, item, subject, frame, mask, tolerance, compared, crop, links=regions)
                            for side, item, frame in (("baseline", baseline, old), ("candidate", candidate, new))})
 
 
-def compare_with_pixels(history, subject, head, *, crop=False, **kwargs):
+def compare_with_pixels(history, subject, head, *, crop=False, regions=False, **kwargs):
     from .history_compare import compare_revisions
 
     result = compare_revisions(history, subject, head, **kwargs)
@@ -183,5 +196,5 @@ def compare_with_pixels(history, subject, head, *, crop=False, **kwargs):
         with history.catalog._get_connection() as conn:
             conn.execute("BEGIN")
             result["pixels"] = compare_pixels(history, conn, result["head"]["revision"],
-                                              result["subject"], baseline, candidate, crop)
+                                              result["subject"], baseline, candidate, crop, regions=regions)
     return result

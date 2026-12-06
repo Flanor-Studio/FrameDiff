@@ -134,8 +134,8 @@ def test_ci_cli_fixture_and_failure_codes(tmp_path):
 
     fixture = FIXTURE / "authoring"
     exe = [sys.executable, "-m", "framediff.cli", "--project", str(tmp_path), "history", "ci"]
-    def invoke(manifest, declaration):
-        result = subprocess.run([*exe, str(manifest), "--declaration", str(declaration)], capture_output=True, text=True)
+    def invoke(manifest, declaration, *options):
+        result = subprocess.run([*exe, str(manifest), "--declaration", str(declaration), *options], capture_output=True, text=True)
         return result.returncode, json.loads(result.stdout)["data"]
 
     code, good = invoke(fixture / "session.json", fixture / "visual-history.json")
@@ -144,10 +144,52 @@ def test_ci_cli_fixture_and_failure_codes(tmp_path):
     data["policy"]["require_review"] = True
     policies = tmp_path / "visual-history.json"
     policies.write_text(json.dumps(data))
-    code, failed = invoke(fixture / "session.json", policies)
+    reports = tmp_path / "reports"
+    code, failed = invoke(fixture / "session.json", policies, "--report-dir", str(reports))
     assert code == 1 and failed["pending_review"] == 2
     assert good["record"] == failed["record"]
+    report = json.loads((reports / "review.json").read_text())
+    assert report["evaluated_heads"] == [failed["record"]]
+    assert report["policy"]["require_review"]
+    assert len(report["observations"]) == failed["observations_total"]
+    assert "#/review?" in (reports / "review.md").read_text()
+    retry = subprocess.run([*exe[:-1], "ci-evaluate", str(reports / "review.json")], capture_output=True, text=True)
+    assert retry.returncode == 1
+    assert json.loads(retry.stdout)["data"]["counts"] == failed["counts"]
     broken = tmp_path / "broken.json"
     broken.write_text(json.dumps(dict(schema_version=1, clips=[], recording_error="Window exited")))
-    code, failure = invoke(broken, policies)
+    code, failure = invoke(broken, policies, "--report-dir", str(reports))
     assert code == 2 and failure["status"] == "recording_failure"
+    assert "Window exited" in (reports / "review.md").read_text()
+
+
+def test_ci_worker_shards_reject_incomplete_or_changed_inputs(history, declaration, tmp_path):
+    import json
+
+    from framediff.history_shards import assemble
+    from framediff.media import compute_file_hash
+
+    coordinator = session([], submission="suite")
+    parts = []
+    for index in range(2):
+        root = tmp_path / str(index)
+        root.mkdir()
+        (root / "frame.png").write_bytes((FIXTURE / "game.png").read_bytes())
+        worker = session([dict(file="frame.png", run=f"worker-{index}", subject="home")], submission="suite")
+        (root / "session.json").write_text(worker.model_dump_json())
+        path = root / "shard.json"
+        path.write_text(json.dumps(dict(index=index, count=2, session="session.json", sha256={
+            file: compute_file_hash(root / file) for file in ("frame.png", "session.json")
+        })))
+        parts.append(path)
+
+    with pytest.raises(ValueError, match="Missing shards"):
+        assemble(coordinator, parts[:1])
+    combined = assemble(coordinator, [parts[1], parts[0], parts[1]])
+    assert [clip.run for clip in combined.clips] == ["worker-0", "worker-1"]
+    first = ci(history, combined, declaration, tmp_path)
+    assert first["record"] == ci(history, assemble(coordinator, parts), declaration, tmp_path)["record"]
+    assert first["observations_total"] == 2
+    (parts[0].parent / "frame.png").write_bytes(b"interrupted upload")
+    with pytest.raises(ValueError, match="changed shard input"):
+        assemble(coordinator, parts)

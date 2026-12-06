@@ -322,6 +322,11 @@ class Catalog:
 
             migrate_history_event_index(conn)
 
+        if current_version < 8 and conn.execute("SELECT 1 FROM schema_version WHERE version=7").fetchone():
+            from framediff.history_schema import migrate_history_annotations
+
+            migrate_history_annotations(conn)
+
     def register_capture_index(
         self, manifest: CaptureManifest, events: list[GameplayEvent], artifacts: list[Artifact],
         *, connection: sqlite3.Connection | None = None,

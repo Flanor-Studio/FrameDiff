@@ -443,6 +443,12 @@ async function drawer(root: HTMLElement, scope: URLSearchParams, s: Subject, all
       if (obs.end_ms !== undefined) controls.append(anchor("Play interval", url(scope, {frame: null, crop: null, pair: null})));
     }
     if (obs.region) controls.append(anchor(crop ? "Full frame" : "Crop to region", url(scope, {crop: crop ? null : "1"})));
+    const branch = scope.get("reviewBranch") || info.refs.find(ref =>
+      ref.kind === "branch" && ref.rev === obs.revision)?.name;
+    if (branch) {
+      const review = new URLSearchParams({project, branch, rev:obs.revision, obs:obs.id});
+      controls.append(anchor("Open in Review", "#/review?" + review));
+    }
     box.append(controls);
   }
   if (s.history.length) {
