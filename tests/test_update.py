@@ -54,7 +54,7 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
     if current != "0.1.0":
         assert not calls and response["data"]["version"] == current and not response["data"]["updated"]
     elif not expected_exit:
-        command = (["uv", "pip", "install", "--python", "python", "--upgrade-package", "framediff"]
+        command = (["uv", "tool", "install", "--python", "python"]
                    if manager == "uv" else ["python", "-m", "pip", "install", "--upgrade"])
         assert calls == [[*command, f"framediff[ui] @ {url}#sha256={digest}"]]
         assert response["data"] == {"previous_version": current, "version": "0.2.0", "updated": True}

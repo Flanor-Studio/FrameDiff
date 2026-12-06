@@ -3,6 +3,7 @@
 import importlib.metadata
 import importlib.util
 import json
+import os
 from pathlib import Path
 import re
 import site
@@ -47,11 +48,14 @@ def update() -> dict:
     extras = "[ui]" if all(importlib.util.find_spec(name) for name in ("fastapi", "uvicorn")) else ""
     requirement = f"framediff{extras} @ {url}#sha256={checksum.removeprefix('sha256:')}"
 
-    if (Path(sys.prefix) / "uv-receipt.toml").is_file():
-        command = ["uv", "pip", "install", "--python", sys.executable, "--upgrade-package", "framediff"]
+    prefix = Path(sys.prefix)
+    if (prefix / "uv-receipt.toml").is_file():
+        env = os.environ | {"UV_TOOL_DIR": str(prefix.parent)}
+        subprocess.run(["uv", "tool", "install", "--python", sys.executable, requirement],
+                       env=env, cwd=prefix.parent, stdout=sys.stderr, check=True)
     else:
         command = [sys.executable, "-m", "pip", "install", "--upgrade"]
         if package_dir.is_relative_to(Path(site.getusersitepackages()).resolve()):
             command.append("--user")
-    subprocess.run([*command, requirement], cwd=package_dir, stdout=sys.stderr, check=True)
+        subprocess.run([*command, requirement], cwd=package_dir.parent, stdout=sys.stderr, check=True)
     return dict(previous_version=current, version=version, updated=True)

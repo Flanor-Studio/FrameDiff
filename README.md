@@ -14,7 +14,7 @@ framediff ui
 
 The Inspector listens on localhost. Set `artifact_dir` in `observer.json` to choose where FrameDiff keeps its recordings and index.
 
-Run `framediff update` to install the latest stable [GitHub release](https://github.com/Flanor-Studio/FrameDiff/releases/latest) in your existing pip or uv tool installation.
+Run `framediff update` to install the latest stable [GitHub release](https://github.com/Flanor-Studio/FrameDiff/releases/latest) in your existing pip or uv tool installation. On Windows, run `python -m framediff.cli update` with the Python that runs FrameDiff so the launcher can be replaced.
 
 [Visual history](docs/visual-history.md) · [Playable replay](docs/playable-replay.md) · [Changelog](CHANGELOG.md)
 
