@@ -1,5 +1,6 @@
 """Install the latest stable FrameDiff wheel from GitHub Releases."""
 
+from hashlib import sha256
 import importlib.metadata
 import importlib.util
 import json
@@ -9,6 +10,7 @@ import re
 import site
 import subprocess
 import sys
+from tempfile import TemporaryDirectory
 from urllib.request import Request, urlopen
 
 from . import __version__
@@ -46,16 +48,34 @@ def update() -> dict:
     if dist is None or Path(dist.locate_file("framediff")).resolve() != package_dir:
         raise ValueError("Install a FrameDiff release before using update on a source checkout")
     extras = "[ui]" if all(importlib.util.find_spec(name) for name in ("fastapi", "uvicorn")) else ""
-    requirement = f"framediff{extras} @ {url}#sha256={checksum.removeprefix('sha256:')}"
+
+    with urlopen(url, timeout=30) as response:
+        contents = response.read()
+    if "sha256:" + sha256(contents).hexdigest() != checksum:
+        raise ValueError(f"FrameDiff wheel checksum does not match release {tag}")
 
     prefix = Path(sys.prefix)
-    if (prefix / "uv-receipt.toml").is_file():
-        env = os.environ | {"UV_TOOL_DIR": str(prefix.parent)}
-        subprocess.run(["uv", "tool", "install", "--python", sys.executable, requirement],
-                       env=env, cwd=prefix.parent, stdout=sys.stderr, check=True)
-    else:
-        command = [sys.executable, "-m", "pip", "install", "--upgrade"]
-        if package_dir.is_relative_to(Path(site.getusersitepackages()).resolve()):
-            command.append("--user")
-        subprocess.run([*command, requirement], cwd=package_dir.parent, stdout=sys.stderr, check=True)
+    uv_tool = (prefix / "uv-receipt.toml").is_file()
+    # uv records the wheel path for future tool upgrades.
+    cache = prefix.parent / ".framediff-releases" if uv_tool else None
+    if cache is not None:
+        cache.mkdir(exist_ok=True)
+    with TemporaryDirectory(dir=cache) as stage:
+        downloaded = Path(stage) / wheel
+        downloaded.write_bytes(contents)
+        if uv_tool:
+            verified_wheel = cache / wheel
+            downloaded.replace(verified_wheel)
+            env = os.environ | {"UV_TOOL_DIR": str(prefix.parent)}
+            command = ["uv", "tool", "install", "--python", sys.executable]
+            cwd = prefix.parent
+        else:
+            verified_wheel = downloaded
+            env = None
+            command = [sys.executable, "-m", "pip", "install", "--upgrade"]
+            if package_dir.is_relative_to(Path(site.getusersitepackages()).resolve()):
+                command.append("--user")
+            cwd = package_dir.parent
+        requirement = f"framediff{extras} @ {verified_wheel.as_uri()}"
+        subprocess.run([*command, requirement], env=env, cwd=cwd, stdout=sys.stderr, check=True)
     return dict(previous_version=current, version=version, updated=True)
