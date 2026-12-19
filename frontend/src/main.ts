@@ -24,7 +24,7 @@ async function init() {
   appDiv.innerHTML = `
     <header class="app-header">
       <div class="header-left">
-        <a href="#/captures" class="brand">
+        <a href="#/map?mode=diff" class="brand">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
             <circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>
           </svg>
@@ -41,12 +41,11 @@ async function init() {
       </div>
 
       <nav class="nav-links" aria-label="Inspector">
-        <a href="#/review" class="nav-link" id="nav-review">Review</a>
-        <a href="#/captures" class="nav-link" id="nav-captures">Captures</a>
-        <a href="#/map" class="nav-link" id="nav-map">Visual map</a>
-        <a href="#/replay" class="nav-link" id="nav-replay">Replay</a>
+        <a href="#/map?mode=diff" class="nav-link" id="nav-overview">Overview</a>
+        <a href="#/map?mode=routes" class="nav-link" id="nav-explore">Explore</a>
         <a href="#/compare" class="nav-link" id="nav-compare">Compare</a>
-        <a href="#/activity" class="nav-link" id="nav-activity">Activity</a>
+        <a href="#/map?mode=history" class="nav-link" id="nav-history">History</a>
+        <a href="#/captures" class="nav-link" id="nav-captures">Library</a>
       </nav>
 
       <div class="header-right">
@@ -77,11 +76,14 @@ async function init() {
   function handleRoute() {
     const mainContent = document.createElement("div");
     document.getElementById("main-content")!.replaceChildren(mainContent);
-    const hash = window.location.hash || "#/captures";
+    const hash = window.location.hash || "#/map?mode=diff";
     const [pathPart, queryPart] = hash.slice(1).split("?");
     const params = new URLSearchParams(queryPart || "");
 
-    const destination = pathPart.split("/")[1] || "captures";
+    const route = pathPart.split("/")[1];
+    const destination = route === "map" ? (params.get("mode") === "diff" ? "overview"
+      : params.get("mode") === "routes" || !params.size ? "explore" : "history")
+      : ({review:"overview", activity:"overview", replay:"explore"} as Record<string,string>)[route] || route;
     document.querySelectorAll(".nav-link").forEach(link => {
       const active = link.id === "nav-" + destination;
       link.classList.toggle("active", active);

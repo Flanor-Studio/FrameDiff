@@ -7,7 +7,7 @@ import tempfile
 from urllib.parse import urlencode
 from uuid import uuid4
 
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
 
 from .history_media import digest, packed, variant_key
 
@@ -79,14 +79,28 @@ def _frame(history, observation, crop):
 
 def _pixel_delta(base, head, mask, tolerance):
     # Compare alpha as well as color. Ignore invisible RGB under fully transparent pixels.
-    a = Image.alpha_composite(Image.new("RGBA", base.size, (0, 0, 0, 255)), base)
-    b = Image.alpha_composite(Image.new("RGBA", head.size, (0, 0, 0, 255)), head)
-    red, green, blue, _ = ImageChops.difference(a, b).split()
-    alpha = ImageChops.difference(base.getchannel("A"), head.getchannel("A"))
+    if base.getextrema()[3][0] == head.getextrema()[3][0] == 255:
+        red, green, blue, alpha = ImageChops.difference(base, head).split()
+    else:
+        a = Image.alpha_composite(Image.new("RGBA", base.size, (0, 0, 0, 255)), base)
+        b = Image.alpha_composite(Image.new("RGBA", head.size, (0, 0, 0, 255)), head)
+        red, green, blue, _ = ImageChops.difference(a, b).split()
+        alpha = ImageChops.difference(base.getchannel("A"), head.getchannel("A"))
     delta = ImageChops.lighter(ImageChops.lighter(red, green), ImageChops.lighter(blue, alpha))
     delta = ImageChops.multiply(delta, mask)
-    changed = delta.point([0 if v <= tolerance else 255 for v in range(256)])
-    return delta, changed.histogram()[255]
+    return delta, sum(delta.histogram()[tolerance + 1:])
+
+
+def luminance_similarity(before, after, mask):
+    """Global luminance SSIM on unmasked pixels composited over black."""
+    a, b = (ImageChops.multiply(image.convert("L"), image.getchannel("A")) for image in (before, after))
+    left, right = (ImageStat.Stat(image, mask) for image in (a, b))
+    x, y = left.mean[0], right.mean[0]
+    variance = left.var[0] + right.var[0]
+    mse = ImageStat.Stat(ImageChops.difference(a, b), mask).rms[0] ** 2
+    twice_covariance = variance + (x-y)**2 - mse
+    c1, c2 = (0.01 * 255)**2, (0.03 * 255)**2
+    return (2*x*y + c1) * (twice_covariance + c2) / ((x*x + y*y + c1) * (variance + c2))
 
 
 def _repeat_variation(history, conn, obs, subject, image, mask, tolerance, compared, crop, *, links=False):
@@ -163,6 +177,7 @@ def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=F
                   nominate_for_review=ratio > allowed_ratio)
     if not diagnostics:
         return result
+    result["global_luminance_ssim"] = luminance_similarity(old, new, mask)
     positions = [[o["media"]["sha256"], o.get("frame", {}).get("identity", {}).get("ordinal", 0)]
                  for o in (baseline, candidate)]
     key = ["pixel-comparison-v1", Image.__version__, positions, [x, y, w, h], masks, tolerance]

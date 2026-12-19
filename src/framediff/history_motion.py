@@ -2,11 +2,12 @@
 
 from bisect import bisect_left
 import math
+import subprocess
 from statistics import median
 from urllib.parse import urlencode
 
 from .alignment import resolve_selection
-from .history_media import frame_hashes
+from .history_media import frame_hashes, passthrough_flags
 from .history_query import permalink
 from .media import build_frame_index
 
@@ -52,6 +53,39 @@ def _frame_samples(manifest, times):
             continue
         samples[i] = sample
     return samples
+
+
+def change_path(source, timeline, baseline, region):
+    """Sample the centroid of visible RGB changes relative to the pre-event frame."""
+    x, y, width, height = region
+    frames = [f for f in timeline if f["ordinal"] >= baseline["ordinal"]]
+    step = max(1, math.ceil(len(frames) / 120))
+    sample = frames[::step]
+    filters = (f"trim=start_frame={baseline['ordinal']}:end_frame={frames[-1]['ordinal']+1},"
+               f"select=not(mod(n\\,{step})),format=rgb24,crop={width}:{height}:{x}:{y}:exact=1,"
+               "scale=32:32:flags=area,format=rgb24")
+    raw = subprocess.run(["ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-map", "0:v:0", "-an",
+                          "-vf", filters, *passthrough_flags(), "-f", "rawvideo", "-"],
+                         capture_output=True, check=True, timeout=120).stdout
+    stride = 32 * 32 * 3
+    if len(raw) != len(sample) * stride:
+        raise ValueError("Motion samples differ from the indexed timeline")
+    points = []
+    for index, frame in enumerate(sample[1:], 1):
+        start = index * stride
+        total = sx = sy = 0
+        for pixel in range(32 * 32):
+            offset = pixel * 3
+            weight = max(abs(raw[start+i] - raw[i]) for i in range(offset, offset+3))
+            if weight > 8:
+                total += weight
+                sx += weight * (pixel % 32 + 0.5)
+                sy += weight * (pixel // 32 + 0.5)
+        if total:
+            points.append(dict(aligned_ms=frame["aligned_ms"], ordinal=frame["ordinal"],
+                               x=round(x + width * sx / (32 * total), 2),
+                               y=round(y + height * sy / (32 * total), 2)))
+    return points
 
 
 def _measure(history, project_id, obs, region, event, occurrence, manual, label, max_gap_ms):
@@ -124,11 +158,16 @@ def _measure(history, project_id, obs, region, event, occurrence, manual, label,
             recovery_range = [previous["aligned_ms"], recovery]
             break
         previous = frame
+    pacing = sorted(b["video_ms"] - a["video_ms"] for a, b in zip(timeline, timeline[1:]))
+    recorded_pacing = None
+    if pacing and pacing[0] > 0:
+        recorded_pacing = dict(samples=len(pacing), mean_ms=sum(pacing) / len(pacing),
+                               p95_ms=pacing[math.ceil(0.95 * len(pacing)) - 1])
     params = urlencode(dict(project=project_id))
     return dict(observation=obs["id"], revision=obs["revision"], run=obs["run"], capture=obs.get("capture"),
                 address=permalink(project_id, obs["revision"], obs["subject"], obs["id"]),
                 media_url=f"/api/v1/history/observations/{obs['id']}/media?{params}",
-                region=region, anchor=anchor, anchor_ms=at, timing_domain=domain, frames=timeline,
+                region=region, anchor=anchor, anchor_ms=at, timing_domain=domain, frames=timeline, recorded_pacing=recorded_pacing,
                 source_time_model=manifest.time_model if manifest else None,
                 marked_interval_ms=[obs["at_ms"], obs.get("end_ms")], baseline_ordinal=baseline["ordinal"] if baseline else None,
                 sampling_gaps=gaps, max_gap_ms=limit, onset_ms=onset, recovery_ms=recovery,
@@ -137,7 +176,7 @@ def _measure(history, project_id, obs, region, event, occurrence, manual, label,
 
 
 def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, before_anchor_ms=None,
-                   after_anchor_ms=None, manual_label=None, max_gap_ms=None, region=None):
+                   after_anchor_ms=None, manual_label=None, max_gap_ms=None, region=None, trajectory=False):
     """Compare observed motion in native pixels. Frame times and bounds use each run's own anchor."""
     before, after = history.observation(before_id), history.observation(after_id)
     manual = before_anchor_ms is not None or after_anchor_ms is not None
@@ -167,6 +206,12 @@ def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, be
     for key, obs, native_region, stamp in zip(("before", "after"), (before, after), regions,
                                                (before_anchor_ms, after_anchor_ms)):
         result[key] = _measure(history, project_id, obs, native_region, event, occurrence, stamp, manual_label, max_gap_ms)
+        if trajectory and result[key]["baseline_ordinal"] is not None:
+            side = result[key]
+            baseline = next(f for f in side["frames"] if f["ordinal"] == side["baseline_ordinal"])
+            bounds = native_region or (0, 0, obs["media"]["width"], obs["media"]["height"])
+            side["change_centroids"] = change_path(history.media.verified_path(obs["media"]["sha256"]),
+                                                    side["frames"], baseline, bounds)
     sides = (result["before"], result["after"])
     if any(s["timing_domain"] == "encoded_frame_map" for s in sides):
         return dict(result, status="insufficient_evidence",
@@ -180,4 +225,56 @@ def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, be
     if sides[0]["timing_domain"] != sides[1]["timing_domain"]:
         return dict(result, status="incompatible", reason="The measured onset intervals use different clocks.")
     result.update(status="observed", onset_delta_ms=round(sides[1]["onset_ms"] - sides[0]["onset_ms"], 6))
+    return result
+
+
+def first_slowdown(history, subject, base, head, event, threshold_ms, variant=None, occurrence=0):
+    """Follow the selected map ancestry, comparing each sampled interval to a fixed baseline."""
+    from .history_compare import compare_revisions
+    from .history_reader import HistoryClient, revision_context
+
+    if not math.isfinite(threshold_ms) or threshold_ms <= 0 or occurrence < 0:
+        raise ValueError("Supply a positive finite delay and a nonnegative event occurrence")
+    with HistoryClient.from_history(history)._read(head) as (conn, (_, tip, revisions, _)):
+        origin = revision_context(history, conn, base)[1]
+        path = []
+        rev = tip
+        while rev != origin:
+            if rev not in revisions:
+                raise ValueError("Baseline must be on the selected map ancestry")
+            path.append(rev)
+            rev = revisions[rev]["map_parent"]
+        pair = compare_revisions(history, subject, tip, base=origin, variant=variant,
+                                 _conn=conn, _revisions=revisions)
+        baseline = pair["base"]["exact"]
+        if not baseline or not baseline.get("end_ms"):
+            raise ValueError("Baseline requires an exact marked interval")
+        sid = pair["subject"]
+        samples = []
+        for rev in reversed(path):
+            row = conn.execute("""SELECT o.id FROM vh_observations o LEFT JOIN vh_assignments a
+                ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
+                WHERE o.project=? AND o.rev=? AND coalesce(a.subject,o.subject)=? AND o.variant=?
+                AND json_extract(o.data,'$.end_ms') IS NOT NULL ORDER BY o.rowid DESC LIMIT 1""",
+                (history.project, rev, sid, baseline["variant_key"])).fetchone()
+            samples.append((rev, row and row[0]))
+    result = dict(subject=sid, status="no_slowdown_observed", threshold_ms=threshold_ms,
+                  variant=baseline["variant"], baseline=origin, checked=0, gaps=[])
+    last = origin
+    for rev, obs in samples:
+        if not obs:
+            result["gaps"].append(dict(revision=rev, reason="missing_interval"))
+            continue
+        motion = compare_motion(history, baseline["id"], obs, event=event, occurrence=occurrence)
+        if motion["status"] != "observed":
+            result["gaps"].append(dict(revision=rev, reason=motion["reason"]))
+            continue
+        result["checked"] += 1
+        if motion["onset_delta_ms"] >= threshold_ms:
+            return dict(result, status="slower", last_known_good=last, first_observed=rev,
+                        onset_delta_ms=motion["onset_delta_ms"], timing_domain=motion["after"]["timing_domain"],
+                        address=motion["after"]["address"], media=motion["after"]["media_url"])
+        last = rev
+    if result["gaps"] or not result["checked"]:
+        result["status"] = "incomplete"
     return result

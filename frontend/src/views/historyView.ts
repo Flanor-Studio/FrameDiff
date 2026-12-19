@@ -5,13 +5,21 @@ import type { Observation, Params, Project, Subject } from "./historyUi";
 import { reviewPanel, reviewQueue } from "./historyReviewView";
 import { comparisonPanel } from "./historyComparisonView";
 
-const statuses = ["observed", "added", "changed", "unchanged", "missing", "never_observed", "retired"];
+const statuses = ["uncovered", "observed", "added", "changed", "unchanged", "missing", "never_observed", "retired"];
 
 function subjectUrl(params: URLSearchParams, s: Subject) {
   return url(params, {subject: s.id, obs: s.observation?.id ?? null, frame: null, pair: null, crop: null});
 }
 
-function diagram(group: Subject[], all: Subject[], params: URLSearchParams) {
+function thumbnail(project: string, observation: string, label: string) {
+  const img = element("img");
+  img.loading = "lazy";
+  img.alt = label;
+  img.src = "/api/v1/history/observations/" + encodeURIComponent(observation) + "/thumbnail?" + new URLSearchParams({project});
+  return img;
+}
+
+function diagram(group: Subject[], all: Subject[], params: URLSearchParams, previews = true) {
   const byId = new Map(all.map(s => [s.id, s]));
   const visible = new Set(group.map(s => s.id));
   function include(id?: string) {
@@ -43,7 +51,7 @@ function diagram(group: Subject[], all: Subject[], params: URLSearchParams) {
   function link(s: Subject) {
     return svgElement("a", {href: subjectUrl(params, s), tabindex: 0, "aria-label": s.label + ", " + readable(s.coverage)});
   }
-  const nodeWidth = Math.max(284, ...cards.map(s => s.label.length * 9 + 72));
+  const nodeWidth = Math.max(320, ...cards.map(s => s.label.length * 9 + 72)) + (previews ? 84 : 0);
   function draw(s: Subject, depth: number) {
     const x = 12 + Math.min(depth, 3) * 16;
     const dest = link(s);
@@ -55,12 +63,20 @@ function diagram(group: Subject[], all: Subject[], params: URLSearchParams) {
       return;
     }
     rows.set(s.id, y + 22);
+    const textX = x + (previews && s.observation ? 92 : 10);
     dest.append(svgElement("rect", {x, y, width: nodeWidth - x, height: 54, rx: 6,
       fill: s.coverage === "observed" ? "#f1f5f9" : "#fdf8ed", stroke: "#94a3b8",
       "stroke-dasharray": s.status === "proposed" ? "4 3" : ""}),
-      svgElement("text", {x: x + 10, y: y + 22, fill: "#172338", "font-size": 15}, s.label),
-      svgElement("text", {x: x + 10, y: y + 41, fill: "#475569", "font-size": 11},
-        [s.kind, s.status, readable(s.coverage)].join(" · ")));
+      svgElement("text", {x: textX, y: y + 22, fill: "#172338", "font-size": 15}, s.label),
+      svgElement("text", {x: textX, y: y + 41, fill: "#475569", "font-size": 11},
+        [s.kind, s.status, readable(s.coverage), s.change].filter(Boolean).join(" · ")));
+    if (previews && s.observation) {
+      const box = svgElement("foreignObject", {x:x+5, y:y+4, width:80, height:46});
+      const img = thumbnail(params.get("project")!, s.observation.id, s.observation.revision);
+      img.style.cssText = "width:100%;height:100%;object-fit:contain";
+      box.append(img);
+      dest.append(box);
+    }
     nodes.append(dest);
     y += 66;
     for (const child of children.get(s.id) ?? []) draw(child, depth + 1);
@@ -102,7 +118,7 @@ function exportDiagram(groups: Map<string, Subject[]>, all: Subject[], params: U
   }
   for (const [name, group] of groups) {
     svg.append(svgElement("text", {x: 12, y}, name));
-    const graphic = diagram(group, all, params);
+    const graphic = diagram(group, all, params, false);
     graphic.querySelectorAll("a").forEach(a => a.removeAttribute("href"));
     graphic.setAttribute("y", String(y += 8));
     svg.append(graphic);
@@ -182,15 +198,37 @@ function inbox(params: URLSearchParams) {
 }
 
 interface DiffEvidence {
-  revision: string;
-  variant_key: string;
-  frame: {ordinal: number} | null;
-  original: {url: string};
+  id: string; revision: string; variant_key: string;
+}
+interface DiffRow {
+  label: string; status: string; address: string; reason?: string;
+  candidate?: DiffEvidence | null; baseline?: DiffEvidence | null;
 }
 
 async function visualDiff(root: HTMLElement, scope: URLSearchParams) {
   const query = new URLSearchParams({project:scope.get("project")!, head:scope.get("rev")!});
   if (scope.has("variant")) query.set("variant", scope.get("variant")!);
+  const base = scope.get("baseline");
+  async function page() {
+    if (!base) return read<{items:DiffRow[]; next_cursor:string|null; checked:number; missing_coverage:number}>("query/diff?" + query);
+    query.set("base", base);
+    const result = await read<{items:{
+      key:string; status:string; address:string; reason?:string;
+      base?:{exact:DiffEvidence|null}; head?:{exact:DiffEvidence|null};
+    }[]; next_cursor:string|null}>("query/changes?" + query);
+    const items: DiffRow[] = [];
+    for (const row of result.items) {
+      if (row.status === "unchanged") continue;
+      const candidate = row.head?.exact;
+      const baseline = row.base?.exact;
+      const address = new URL(row.address, location.href);
+      const params = new URLSearchParams(address.hash.split("?")[1]);
+      const status = row.status === "missing" && candidate && !baseline ? "new" : row.status;
+      items.push({label:row.key, status, candidate, baseline, reason:status === "new" ? undefined : row.reason,
+        address:url(params, {compare:"pair", against:base, variant:scope.get("variant")})});
+    }
+    return {items, checked:result.items.length, next_cursor:result.next_cursor, missing_coverage:0};
+  }
   const status = element("p");
   status.setAttribute("role", "status");
   const rows = element("ul", "", "history-items");
@@ -203,29 +241,26 @@ async function visualDiff(root: HTMLElement, scope: URLSearchParams) {
     more.disabled = true;
     status.textContent = "Checking stored observations…";
     try {
-      const result = await read<{items: {
-        label: string; status: string; reason?: string; address: string;
-        candidate: DiffEvidence; baseline: DiffEvidence | null;
-      }[]; next_cursor: string | null; checked: number}>("query/diff?" + query);
+      const result = await page();
       for (const item of result.items) {
         const row = element("li");
         const link = anchor("", item.address);
         for (const evidence of [item.baseline, item.candidate]) {
           if (!evidence) continue;
-          const img = element("img");
-          img.src = evidence.original.url + "&frame=" + (evidence.frame?.ordinal ?? 0);
-          img.alt = evidence.revision;
-          img.loading = "lazy";
-          link.append(img);
+          link.append(thumbnail(scope.get("project")!, evidence.id, evidence.revision));
         }
         link.append(element("span", item.label));
-        row.append(link, element("small", [readable(item.status), item.candidate.variant_key, item.reason]
+        row.append(link, element("small", [readable(item.status), item.candidate?.variant_key ?? item.baseline?.variant_key, item.reason]
           .filter(Boolean).join(" · ")));
         rows.append(row);
         if (item.status === "changed") changed += 1;
       }
       checked += result.checked;
       status.textContent = checked ? `${changed} changed · ${checked} checked` : "No recorded observations for this selection.";
+      if (result.missing_coverage) {
+        status.append(" · ", anchor(result.missing_coverage + " subjects without evidence",
+          url(scope, {mode:"history", view:"list", status:"uncovered"})));
+      }
       more.hidden = !result.next_cursor;
       if (result.next_cursor) query.set("cursor", result.next_cursor);
     } catch (error) {
@@ -236,12 +271,16 @@ async function visualDiff(root: HTMLElement, scope: URLSearchParams) {
   await load();
 }
 
+type VisualMap = {revision: string; subjects: Subject[]};
+let lastMap: {key: string; data: VisualMap} | undefined;
+
 export async function renderHistoryView(root: HTMLElement, params: URLSearchParams) {
   try {
     const projects = await read<Project[]>("projects");
     if (!projects.length) {
       const empty = element("p");
-      empty.innerHTML = "No mapped subjects yet. Import a map with " + identifier("framediff history apply") + ".";
+      empty.innerHTML = "No mapped subjects yet. Record a game window with " + identifier("framediff record") + " or ";
+      empty.append(anchor("browse imported recordings", "#/captures"));
       root.append(empty, inbox(params));
       return;
     }
@@ -269,12 +308,19 @@ export async function renderHistoryView(root: HTMLElement, params: URLSearchPara
         params.get("variant") ?? "", v => navigate({...reset, variant: v})));
     root.append(bar);
     if (params.get("mode") === "diff") {
+      bar.append(select("Baseline", [["","Previous observation"],
+        ...project.refs.map(r => [r.name,r.kind + " · " + r.name] as [string,string]),
+        ...project.revisions.map(r => [r,r] as [string,string])],
+        params.get("baseline") ?? "", value => navigate({baseline:value})));
       await visualDiff(root, scope);
       return;
     }
     const query = new URLSearchParams({project: project.id, rev: requestedRev});
     if (params.has("variant")) query.set("variant", params.get("variant")!);
-    const map = await read<{revision: string; subjects: Subject[]}>("map?" + query);
+    const key = JSON.stringify([query.toString(), project.heads]);
+    const map = lastMap?.key === key ? lastMap.data : await read<VisualMap>("map?" + query);
+    if (!root.isConnected) return;
+    lastMap = {key, data:map};
     scope.set("rev", map.revision);
     await reviewQueue(root, scope, project);
     let selected: Subject | undefined;
@@ -310,7 +356,9 @@ export async function renderHistoryView(root: HTMLElement, params: URLSearchPara
     const groups = new Map<string, Subject[]>();
     for (const s of map.subjects) {
       const group = s.flow || "Ungrouped";
-      if (flow && flow !== group || status && status !== s.coverage && status !== s.change) continue;
+      if (flow && flow !== group) continue;
+      if (status === "uncovered" ? !["missing","never_observed"].includes(s.coverage)
+        : status && status !== s.coverage && status !== s.change) continue;
       if (![s.label,s.key,...s.aliases].join(" ").toLowerCase().includes(search.value.toLowerCase())) continue;
       if (!groups.has(group)) groups.set(group, []);
       groups.get(group)!.push(s);

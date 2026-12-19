@@ -36,9 +36,9 @@ def add_parsers(commands):
     actions.add_parser("audit", help="Verify portable history and rebuild its index")
     changes = commands.add_parser("changes", help="Compare a subject across revisions or against an approved reference")
     changes.add_argument("subject", nargs="?")
-    changes.add_argument("--head", required=True)
+    changes.add_argument("--head")
     changes.add_argument("--head-observation", help="Select an exact candidate observation at the head revision")
-    target = changes.add_mutually_exclusive_group(required=True)
+    target = changes.add_mutually_exclusive_group()
     target.add_argument("--base")
     target.add_argument("--merge-base", metavar="OTHER_REVISION")
     target.add_argument("--against-approved", metavar="BRANCH")
@@ -49,10 +49,19 @@ def add_parsers(commands):
     diff.add_argument("subject", nargs="?")
     diff.add_argument("--head", help="Revision or reference (defaults to the latest indexed revision)")
     diff.add_argument("--variant", help="Exact observed dimensions as a JSON object")
+    regression = actions.add_parser("slowdown", help="Locate the first sampled onset delay along map ancestry")
+    regression.add_argument("subject")
+    regression.add_argument("--base", required=True)
+    regression.add_argument("--head")
+    regression.add_argument("--event", required=True)
+    regression.add_argument("--occurrence", type=int, default=0)
+    regression.add_argument("--threshold-ms", required=True, type=float)
+    regression.add_argument("--variant")
     motion = actions.add_parser("motion", help="Compare two intervals aligned by a common event or manual anchors")
     motion.add_argument("before")
     motion.add_argument("after")
     motion.add_argument("--event")
+    motion.add_argument("--trajectory", action="store_true", help="Sample the centroid of changed pixels")
     motion.add_argument("--occurrence", type=int, default=0)
     motion.add_argument("--before-anchor-ms", type=float)
     motion.add_argument("--after-anchor-ms", type=float)
@@ -97,7 +106,7 @@ def add_parsers(commands):
         parser.add_argument("--project-id")
     map_cmd.add_argument("--flow")
     map_cmd.add_argument("--full", action="store_true", help="Preserve the legacy unbounded map schema")
-    search = commands.add_parser("search", help="Find subjects by labels, aliases or review notes")
+    search = commands.add_parser("search", aliases=["find"], help="Find subjects by labels, aliases or review notes")
     search.add_argument("text")
     search.add_argument("--flow")
     neighbors = commands.add_parser("neighbors", help="List relationships around a visual subject")
@@ -239,6 +248,8 @@ def run(args, config, store, catalog):
         return run_maintenance(args, history)
     reader = HistoryClient.from_history(history)
     page = {"limit": DEFAULT_ITEMS if args.limit is None else args.limit, "cursor": args.cursor} if hasattr(args, "limit") else {}
+    if args.command == "find":
+        return reader.find(args.text, rev=args.rev, flow=args.flow, **page)
     if args.command == "search":
         return reader.search(args.text, rev=args.rev, flow=args.flow, **page)
     if args.command == "neighbors":
@@ -275,9 +286,11 @@ def run(args, config, store, catalog):
     if args.command in ("changes", "diff"):
         from .history_pixels import compare_with_pixels
 
-        if args.command == "diff":
+        if args.command == "diff" or not (args.base or args.merge_base or args.against_approved):
+            if args.command == "changes" and (args.flow or args.head_observation or args.crop):
+                raise HistoryQueryError("invalid_query", "Select a comparison target for these options")
             if not args.subject:
-                return reader.diff(head=args.head, variant=args.variant, **page)
+                return reader.diff(head=args.head, variant=args.variant, compact=args.command == "changes", **page)
             if args.limit is not None or args.cursor is not None:
                 raise HistoryQueryError("invalid_query", "Pagination requires a diff without a subject")
             return compare_with_pixels(history, args.subject, args.head, mode="previous", variant=args.variant)
@@ -285,18 +298,25 @@ def run(args, config, store, catalog):
             if args.base is None or args.head_observation or args.crop:
                 raise HistoryQueryError("invalid_query", "A branch change list requires --base and --head")
             return reader.changes(head=args.head, base=args.base, flow=args.flow, variant=args.variant, **page)
+        if args.head is None:
+            with reader._read() as (_, context):
+                args.head = context[1]
         if args.flow is not None or args.limit is not None or args.cursor:
             raise HistoryQueryError("invalid_query", "Flow filters and pagination require a branch change list")
         mode = "merge_base" if args.merge_base else "approved" if args.against_approved else "pair"
         return compare_with_pixels(history, args.subject, args.head, base=args.merge_base or args.base,
                                    mode=mode, variant=args.variant, branch=args.against_approved, crop=args.crop,
                                    head_observation=args.head_observation)
+    if action == "slowdown":
+        from .history_motion import first_slowdown
+        return first_slowdown(history, args.subject, args.base, args.head, args.event, args.threshold_ms,
+                              args.variant, args.occurrence)
     if getattr(args, "action", None) == "motion":
         from .history_motion import compare_motion
 
         return compare_motion(history, args.before, args.after, event=args.event, occurrence=args.occurrence,
                               before_anchor_ms=args.before_anchor_ms, after_anchor_ms=args.after_anchor_ms,
-                              manual_label=args.manual_label, max_gap_ms=args.max_gap_ms)
+                              manual_label=args.manual_label, max_gap_ms=args.max_gap_ms, trajectory=args.trajectory)
     if getattr(args, "action", None) in ("approved", "review-queue", "decision", "review"):
         from .history_review import ReviewChange, approved, decision, review, review_queue
 

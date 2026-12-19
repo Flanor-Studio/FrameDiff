@@ -514,6 +514,42 @@ class Catalog:
             rows = conn.execute("SELECT capture_id, project_id, scenario, build, seed, created_at FROM captures ORDER BY created_at DESC").fetchall()
             return [dict(r) for r in rows]
 
+    def capture_page(self, scenario, query, review_status, sort_by, sort_desc, limit, offset):
+        order = {"created_at": "c.created_at", "duration_ms": "v.duration_ms",
+                 "scenario": "c.scenario", "capture_id": "c.capture_id", "project_id": "c.project_id",
+                 "build": "c.build", "seed": "c.seed", "events_count": "events_count",
+                 "derived_count": "derived_count", "thumbnail_artifact_id": "thumb"}.get(sort_by, "c.created_at")
+        direction = "DESC" if sort_desc else "ASC"
+        filters = ["c.manifest_json IS NOT NULL"]
+        values = []
+        if scenario:
+            filters.append("c.scenario = ?")
+            values.append(scenario)
+        if review_status:
+            filters.append(f"""coalesce((SELECT decision FROM reviews WHERE target_type='capture'
+                AND target_id=c.capture_id ORDER BY {self._REVIEW_ORDER} LIMIT 1),'unreviewed') = ?""")
+            values.append(review_status)
+        if query:
+            filters.append("""(instr(fold(c.manifest_json), ?) OR
+                coalesce(json_extract(c.manifest_json,'$.resolution[0]'),v.width) || 'x' ||
+                coalesce(json_extract(c.manifest_json,'$.resolution[1]'),v.height) = ? OR
+                EXISTS (SELECT 1 FROM events e WHERE e.capture_id=c.capture_id AND
+                    instr(fold(e.event || ' ' || coalesce(e.data_json,'') || ' ' || coalesce(e.extra_json,'')), ?)))""")
+            term = query.strip().casefold()
+            values.extend((term, term.replace("×", "x").replace(" ", ""), term))
+        source = " FROM captures c LEFT JOIN artifacts v ON v.id=c.capture_id || '_video' WHERE " + " AND ".join(filters)
+        with self._get_connection() as conn:
+            conn.create_function("fold", 1, str.casefold)
+            scenarios = [r[0] for r in conn.execute("SELECT DISTINCT scenario FROM captures WHERE scenario != '' ORDER BY scenario")]
+            total = conn.execute("SELECT count(*)" + source, values).fetchone()[0]
+            rows = conn.execute("""SELECT c.manifest_json,v.width,v.height,v.duration_ms,
+                (SELECT count(*) FROM events WHERE capture_id=c.capture_id) AS events_count,
+                (SELECT count(*) FROM artifacts WHERE capture_id=c.capture_id AND id!=c.capture_id || '_video') AS derived_count,
+                (SELECT id FROM artifacts WHERE capture_id=c.capture_id AND kind IN ('contact_sheet','image') LIMIT 1) AS thumb"""
+                + source + f" ORDER BY {order} {direction},c.created_at DESC,c.capture_id LIMIT ? OFFSET ?",
+                [*values, limit, offset]).fetchall()
+            return rows, total, scenarios
+
     def get_events(self, capture_id: str, event_name: Optional[str] = None) -> List[GameplayEvent]:
         """Retrieve gameplay events for a capture in source order, optionally filtered by event name."""
         with self._get_connection() as conn:

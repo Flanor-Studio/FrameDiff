@@ -512,9 +512,14 @@ async function verifyVisualHistory(page, projectDir, framediff, screenshotsDir) 
   for (const name of ['release', 'candidate']) {
     cli('history', 'apply', path.join(__dirname, 'fixtures', 'visual-history', name + '.json'));
   }
+  await page.eval("location.hash = ''");
+  await page.until("document.querySelector('#nav-overview[aria-current]') && document.body.innerText.includes('3 subjects without evidence')");
+  await page.type('select[aria-label="Baseline"]', 'main');
+  await page.until("document.querySelectorAll('.history-items li').length === 3 && document.body.innerText.includes('4 checked')");
   await page.click('.map-modes a[href="#/map?mode=history"]');
   await page.until(`document.querySelector('.map-modes a[aria-current]')?.textContent === 'Visual history' &&
     !!document.querySelector('select[aria-label=Revision]')`);
+  await page.until("document.querySelector('svg foreignObject img')?.naturalWidth > 0");
   const transition = cli('history', 'show', 'finish', '--rev', 'release-1');
   await page.eval("location.hash = '#/map?rev=release-1'");
   await page.click('svg a[aria-label^="Finish level,"]');
@@ -636,9 +641,11 @@ async function verifyVisualHistory(page, projectDir, framediff, screenshotsDir) 
   await page.type('select[aria-label="Motion alignment"]', 'manual');
   await page.type('input[aria-label="Baseline anchor (ms)"]', '100');
   await page.type('input[aria-label="Candidate anchor (ms)"]', '200');
+  await page.click('.history-comparison form input[type=checkbox]');
   await page.type('input[aria-label="Manual anchor label"]', 'Input in original recording');
   await page.eval("document.querySelector('select[aria-label=\"Motion alignment\"]').form.requestSubmit()");
   await page.until("document.querySelector('.history-comparison')?.textContent.includes('Candidate onset shift 200 ms')");
+  await page.until("document.querySelectorAll('.history-comparison svg polyline').length === 2");
   console.log('[Browser Verification] Motion alignment exposed a 200 ms input-to-effect shift.');
 }
 

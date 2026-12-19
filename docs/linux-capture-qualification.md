@@ -4,7 +4,9 @@
 
 ## Select and record a target
 
-Choose an existing subject at the revision for stills and marks. A standalone still saves one native-size PNG, creates an observation and exits. A clip can be saved without adding any marks.
+Without `--rev`, recording uses the current Git commit, working tree digest and branch when available. Repeated runs on the same build share a revision. Outside a committed Git checkout, each run creates a revision on the local history branch named `local`. Interactive X11 sessions without a window ID prompt you to click a window. Wayland uses the portal. Unknown mark names create screen subjects. An unmarked video contributes its first frame under `recording`. Use named marks to compare corresponding screens.
+
+With `--rev`, choose an existing subject at the revision for stills and marks. A standalone still saves one native-size PNG, creates an observation and exits. A clip can be saved without adding any marks.
 
 ```sh
 framediff record --provider wayland --capabilities

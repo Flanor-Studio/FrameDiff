@@ -202,6 +202,12 @@ class HistoryClient:
             raise HistoryQueryError("invalid_query", "Provide at least one searchable word")
         return self._subjects(rev, flow, None, text.strip(), tokens, limit, cursor)
 
+    def find(self, text, *, rev=None, flow=None, limit=DEFAULT_ITEMS, cursor=None):
+        result = self.search(text, rev=rev, flow=flow, limit=limit, cursor=cursor)
+        result["items"] = [{key: item[key] for key in ("id", "key", "label", "address")}
+                           for item in result["items"]]
+        return result
+
     def _subjects(self, rev, flow, variant, text, tokens, limit, cursor):
         variant = normalize_variant(variant)
         project = self._history.project
@@ -317,7 +323,7 @@ class HistoryClient:
             return dict(schema_version=1, project_id=pid, revision=revision, base_revision=base_revision,
                         **page.pack(items))
 
-    def diff(self, *, head=None, variant=None, limit=DEFAULT_ITEMS, cursor=None):
+    def diff(self, *, head=None, variant=None, limit=DEFAULT_ITEMS, cursor=None, compact=False):
         from .history_compare import compare_revisions
 
         variant = normalize_variant(variant)
@@ -335,6 +341,12 @@ class HistoryClient:
                     AND (s.id,o.variant)>(?,?)
                 GROUP BY s.id,o.variant ORDER BY s.id,o.variant LIMIT ?""",
                 (project, revision, key, key, *(page.after or ["", ""]), limit + 1)).fetchall()
+            missing = conn.execute("""SELECT count(*) FROM vh_subjects s WHERE s.project=? AND s.rev=?
+                AND NOT json_extract(s.data,'$.retired') AND s.id NOT IN (
+                    SELECT coalesce(a.subject,o.subject) FROM vh_observations o LEFT JOIN vh_assignments a
+                    ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
+                    WHERE o.project=? AND o.rev=? AND (? IS NULL OR o.variant=?))""",
+                (project, revision, project, revision, key, key)).fetchone()[0]
             result = page.pack([([row["id"], row["variant"]], row) for row in candidates])
             items = []
             for sid, candidate_variant, label in result["items"]:
@@ -349,8 +361,10 @@ class HistoryClient:
                     subject=sid, label=label, status=comparison["status"], reason=comparison.get("reason"),
                     baseline=compact_observation(pid, baseline["revision"], sid, baseline) if baseline else None,
                     candidate=compact_observation(pid, revision, sid, candidate), address=address))
+            if compact:
+                items = [{key: item[key] for key in ("subject", "label", "status", "address")} for item in items]
             return dict(schema_version=1, project_id=pid, revision=revision, **dict(
-                result, items=items, checked=len(result["items"])))
+                result, items=items, missing_coverage=missing, checked=len(result["items"])))
 
     def review_items(self, *, branch, rev=None, variant=None, text=None, record=None, observation=None,
                      limit=DEFAULT_ITEMS, cursor=None):
