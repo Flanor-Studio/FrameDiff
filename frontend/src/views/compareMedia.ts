@@ -28,7 +28,9 @@ export function comparisonMedia(
           <input class="swipe-handle" aria-label="Baseline and target split" type="range" min="0" max="100" value="50">` : ""}
         </div>
       </div>
-      <div class="compare-controls"><span>Before</span><span>After</span></div>
+      <div class="compare-controls"><span>Before</span>
+        <label>Target opacity <input id="target-opacity" type="range" min="0" max="100" value="100"></label>
+        <span>After</span></div>
     </section>
     <section id="cmp-panel-still" role="tabpanel" aria-labelledby="cmp-tab-still" hidden>
       <div class="compare-stage">${still ? `<img src="${url(still.id)}" alt="Aligned baseline and target frames side by side">` : ""}</div>
@@ -84,6 +86,13 @@ export function comparisonMedia(
   if (first) activate(first);
 
   const split = root.querySelector<HTMLInputElement>(".swipe-handle");
+  const opacity = root.querySelector<HTMLInputElement>("#target-opacity")!;
+  opacity.oninput = () => {
+    if (!split) return;
+    split.value = "0";
+    split.parentElement!.style.setProperty("--split", "0%");
+    root.querySelector<HTMLElement>(".swipe-after")!.style.opacity = String(opacity.valueAsNumber / 100);
+  };
   split?.addEventListener("input", () => split.parentElement!.style.setProperty("--split", split.value + "%"));
 }
 

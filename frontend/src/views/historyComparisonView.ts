@@ -1,5 +1,5 @@
 import { mediaViewport } from "./mediaViewport";
-import { anchor, element, image, mediaUrl, read, readable, select, url, write } from "./historyUi";
+import { anchor, element, image, mediaUrl, read, readable, select, svgElement, url, write } from "./historyUi";
 import type { Observation, Project, Subject } from "./historyUi";
 
 interface Side {
@@ -14,7 +14,7 @@ interface Policy {
 interface Pixels {
   status: string; dimensions?: number[]; region?: number[]; policy?: Policy;
   regions?: {total:number; truncated:boolean; items:{bounds:number[]; changed_pixels:number}[]}; changed_pixels?: number; compared_pixels?: number;
-  masked_pixels?: number; within_tolerance?: boolean; nominate_for_review?: boolean;
+  global_luminance_ssim?: number; masked_pixels?: number; within_tolerance?: boolean; nominate_for_review?: boolean;
   visuals?: {diff: string; overlay: string}; variation?: {baseline: Variation; candidate: Variation}; reason?: string;
 }
 export interface Comparison {
@@ -23,6 +23,8 @@ export interface Comparison {
   approved_reference?: { alternatives:{id:string; branch:string; observation:string; revision:string; action:string}[] };
 }
 interface MotionSide {
+  change_centroids?: {aligned_ms:number; x:number; y:number}[];
+  recorded_pacing?: {mean_ms:number; p95_ms:number};
   anchor_ms: number; onset_ms: number | null; duration_ms: number | null;
   recovery_ms: number | null; timing_domain: string; onset_range_ms: number[] | null; recovery_range_ms: number[] | null;
   sampling_gaps: {from_ms:number; to_ms:number; duration_ms:number; missing_sim_ticks?:number}[];
@@ -102,7 +104,11 @@ export function motionPanel(root: HTMLElement, project: Project, before: Observa
   switchMode();
   mode.onchange = switchMode;
   const submit = element("button", "Align motion", "btn btn-sm");
-  form.append(mode, event.label, occurrence.label, a.label, b.label, label.label, gap.label, submit);
+  const path = element("input");
+  path.type = "checkbox";
+  const plot = element("label", "Plot center of visual changes ");
+  plot.append(path);
+  form.append(mode, event.label, occurrence.label, a.label, b.label, label.label, gap.label, plot, submit);
   const output = element("div");
   form.onsubmit = async input => {
     input.preventDefault();
@@ -115,6 +121,7 @@ export function motionPanel(root: HTMLElement, project: Project, before: Observa
       params.set("event", event.field.value.trim());
       params.set("occurrence", occurrence.field.value);
     }
+    if (path.checked) params.set("trajectory", "true");
     if (gap.field.value) params.set("max_gap_ms", gap.field.value);
     submit.disabled = true;
     output.replaceChildren(element("p", "Aligning original timelines…"));
@@ -132,8 +139,39 @@ export function motionPanel(root: HTMLElement, project: Project, before: Observa
       head.append(headers);
       const body = element("tbody");
       const rows = [motion.before, motion.after];
+      const videos = [...root.querySelectorAll("video")];
+      if (motion.before && motion.after && videos.length === 2) {
+        const anchors = [motion.before.anchor_ms, motion.after.anchor_ms];
+        const starts = [before, after].map((item, i) => (item.frame?.actual_ms ?? item.at_ms ?? 0) - anchors[i]);
+        const start = Math.max(...starts);
+        const end = Math.min(before.end_ms! - anchors[0], after.end_ms! - anchors[1]);
+        if (end > start) {
+          const play = element("button", "Play aligned intervals", "btn btn-sm");
+          play.onclick = async () => {
+            const stop = () => videos.forEach(video => video.pause());
+            videos.forEach((video, i) => {
+              video.currentTime = (start + anchors[i]) / 1000;
+              video.addEventListener("pause", stop, {once:true});
+            });
+            try {
+              await Promise.all(videos.map(video => video.play()));
+              const sync = () => {
+                if (videos.some(video => video.paused) || !play.isConnected) return stop();
+                const elapsed = videos[0].currentTime * 1000 - anchors[0];
+                if (elapsed >= end) return stop();
+                const target = (elapsed + anchors[1]) / 1000;
+                if (Math.abs(videos[1].currentTime - target) > .05 && !videos[1].seeking) videos[1].currentTime = target;
+                requestAnimationFrame(sync);
+              };
+              sync();
+            } catch (error) { stop(); output.append(element("p", String(error))); }
+          };
+          output.append(play);
+        }
+      }
       const range = (r: number[] | null) => r ? r.map(duration).join(" to ") : "Unknown";
       const fields: [string, (s: MotionSide) => string][] = [
+        ["Recorded frame interval (mean / p95)", s => [s.recorded_pacing?.mean_ms, s.recorded_pacing?.p95_ms].map(duration).join(" / ")],
         ["Original timeline", s => readable(s.timing_domain ?? "unknown")],
         ["Anchor", s => duration(s.anchor_ms)], ["Onset after anchor", s => duration(s.onset_ms)],
         ["Onset sampling bounds", s => range(s.onset_range_ms)],
@@ -155,6 +193,24 @@ export function motionPanel(root: HTMLElement, project: Project, before: Observa
         const details = element("details");
         const name = index === 0 ? "Baseline" : "Candidate";
         const item = index === 0 ? before : after;
+        if (side.change_centroids?.length) {
+          const {width, height} = item.media;
+          const figure = element("figure");
+          const caption = element("figcaption", name + " · Center of changes relative to pre-event frame");
+          const chart = svgElement("svg", {viewBox:"0 0 " + width + " " + height, width:"100%", role:"img",
+            "aria-label":caption.textContent!});
+          chart.style.maxWidth = "32rem";
+          chart.append(svgElement("image", {href:mediaUrl(project.id, item, item.frame!.identity.ordinal), width, height}),
+            svgElement("polyline", {points:side.change_centroids.map(p => [p.x,p.y].join(",")).join(" "),
+              fill:"none", stroke:"#ffbd3f", "stroke-width":width/300}));
+          for (const point of side.change_centroids) {
+            const dot = svgElement("circle", {cx:point.x, cy:point.y, r:width/150, fill:"#00dbff"});
+            dot.append(svgElement("title", {}, duration(point.aligned_ms)));
+            chart.append(dot);
+          }
+          figure.append(caption, chart);
+          output.append(figure);
+        }
         const list = element("ul");
         for (const f of side.frames) {
           const li = element("li", `${duration(f.video_ms)} original · ${duration(f.aligned_ms)} aligned · `);
@@ -285,22 +341,48 @@ export async function comparisonPanel(root: HTMLElement, scope: URLSearchParams,
     const pair = element("div", "", "history-native-pair");
     const pixels = result.pixels;
     const motion = before.end_ms !== undefined && after.end_ms !== undefined;
-    if (pixels) panel.append(select("Pixel view", [["pair","Side by side"],["overlay","Overlay"],["diff","Diff"],["crop","Marked region"]],
+    if (pixels) panel.append(select("Pixel view", [["pair","Side by side"],["overlay","Overlay"],["swipe","Swipe"],["diff","Diff"],["crop","Marked region"]],
       pixelView, value => { location.hash = url(scope, {pixelView:value}); }));
-    if (pixels?.visuals && (pixelView === "overlay" || pixelView === "diff")) {
+    const blended = pixels?.visuals && (pixelView === "overlay" || pixelView === "swipe");
+    if (blended) {
+      pair.className = "compare-stage";
+      const stage = element("div", "", "swipe-images");
+      const target = image(project.id, after);
+      const slider = element("input");
+      slider.type = "range";
+      slider.value = "50";
+      stage.append(image(project.id, before), target);
+      if (pixelView === "swipe") {
+        target.className = "swipe-after";
+        slider.className = "swipe-handle";
+        slider.setAttribute("aria-label", "Baseline and candidate split");
+        slider.oninput = () => stage.style.setProperty("--split", slider.value + "%");
+        stage.append(element("div", "", "swipe-line"), slider);
+      } else {
+        const label = element("label", "Candidate opacity ");
+        target.style.opacity = "0.5";
+        slider.oninput = () => { target.style.opacity = String(slider.valueAsNumber / 100); };
+        label.append(slider);
+        panel.append(label);
+      }
+      pair.append(stage);
+    } else if (pixels?.visuals && pixelView === "diff") {
       const img = element("img");
-      img.alt = pixelView === "overlay" ? "Baseline and candidate blended equally" : "Pixel differences above tolerance";
+      img.alt = "Pixel differences above tolerance";
       img.src = pixels.visuals[pixelView];
       pair.append(img);
     } else pair.append(evidenceFigure(project, scope, before, "Baseline", crop && pixels?.status === "compared"),
       evidenceFigure(project, scope, after, "Candidate", crop && pixels?.status === "compared"));
     panel.append(pair);
-    mediaViewport(pair, [...pair.querySelectorAll("img")]);
+    if (!blended) mediaViewport(pair, [...pair.querySelectorAll("img")]);
     if (motion) motionPanel(panel, project, before, after);
     if (pixels) {
       if (pixels.status === "compared") {
         panel.append(element("p", `${pixels.dimensions?.join(" × ")} native pixels · ${pixels.changed_pixels} of ${pixels.compared_pixels} changed · ${pixels.masked_pixels} masked`),
           element("p", pixels.nominate_for_review ? "Pixel changes exceed the review tolerance." : "Pixel changes within tolerance."));
+        if (pixels.global_luminance_ssim != null) {
+          panel.append(element("p", "Global luminance SSIM · " + pixels.global_luminance_ssim.toFixed(4)));
+        }
         for (const [side, sample] of Object.entries(pixels.variation ?? {})) {
           if (!sample.repeats) continue;
           const percent = (n: number) => `${(n * 100).toPrecision(3)}%`;

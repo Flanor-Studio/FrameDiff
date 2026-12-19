@@ -1,7 +1,7 @@
 import { getSession } from "../api";
 
 export interface Project {
-  name: string; id: string; revisions: string[]; variants: string[];
+  heads: string[]; name: string; id: string; revisions: string[]; variants: string[];
   refs: {name: string; kind: string; rev: string}[];
 }
 export interface Observation {
@@ -88,8 +88,8 @@ async function json<T>(response: Response): Promise<T> {
   return payload;
 }
 
-export async function read<T>(path: string): Promise<T> {
-  return json(await fetch("/api/v1/history/" + path));
+export async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
+  return json(await fetch("/api/v1/history/" + path, {signal}));
 }
 
 export async function write<T>(path: string, payload: object): Promise<T> {

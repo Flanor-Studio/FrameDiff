@@ -11,7 +11,7 @@ from .history_pixel_models import PixelPolicy
 from .history_pixels import compare_with_pixels, pixel_artifact
 from .history_query import catalog_options, resolve
 from .history_reader import DEFAULT_ITEMS, HistoryClient, HistoryQueryError
-from .history_previews import MAX_BYTES, artifact as query_artifact
+from .history_previews import MAX_BYTES, _make_artifact, artifact as query_artifact
 from .history_review import ReviewChange, ReviewConflict, approved, decision, review, review_queue
 
 
@@ -35,6 +35,16 @@ def history_router(store, catalog, default_project):
     def query_map(project: str | None = None, rev: str | None = None, flow: str | None = None,
                   variant: str | None = None, limit: int = DEFAULT_ITEMS, cursor: str | None = None):
         return query(project, "map", rev=rev, flow=flow, variant=variant, limit=limit, cursor=cursor)
+
+    @router.get("/query/find")
+    def find(text: str, project: str | None = None):
+        reader = HistoryClient.from_history(service(project))
+        try:
+            return reader.find(text, limit=10)["items"]
+        except HistoryQueryError as exc:
+            if exc.code in ("project_not_found", "invalid_query"):
+                return []
+            raise HTTPException(400, str(exc)) from exc
 
     @router.get("/query/search")
     def query_search(text: str, project: str | None = None, rev: str | None = None, flow: str | None = None,
@@ -137,11 +147,11 @@ def history_router(store, catalog, default_project):
     @router.get("/motion")
     def motion(before: str, after: str, project: str | None = None, event: str | None = None,
                occurrence: int = 0, before_anchor_ms: float | None = None, after_anchor_ms: float | None = None,
-               manual_label: str | None = None, max_gap_ms: float | None = None):
+               manual_label: str | None = None, max_gap_ms: float | None = None, trajectory: bool = False):
         try:
             return compare_motion(service(project), before, after, event=event, occurrence=occurrence,
                                   before_anchor_ms=before_anchor_ms, after_anchor_ms=after_anchor_ms,
-                                  manual_label=manual_label, max_gap_ms=max_gap_ms)
+                                  manual_label=manual_label, max_gap_ms=max_gap_ms, trajectory=trajectory)
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -218,6 +228,18 @@ def history_router(store, catalog, default_project):
                                  store.base_dir)["annotation"]
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
+
+    @router.get("/observations/{observation_id}/thumbnail")
+    def thumbnail(observation_id: str, project: str | None = None):
+        try:
+            history = service(project)
+            obs = history.observation(observation_id)
+            item = _make_artifact(history, history.project, obs, "preview", None, 0, 240, 1, MAX_BYTES)
+            path, meta = query_artifact(history, item["id"])
+            return Response(path.read_bytes(), media_type=meta["mime"],
+                            headers={"Cache-Control": "private, max-age=3600"})
+        except (ValueError, OSError) as exc:
+            raise HTTPException(404, str(exc)) from exc
 
     @router.get("/observations/{observation_id}/media")
     def media(observation_id: str, project: str | None = None, frame: int | None = None, crop: bool = False):

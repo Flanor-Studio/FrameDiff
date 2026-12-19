@@ -86,53 +86,20 @@ def list_captures_service(
 ) -> Dict[str, Any]:
     """List captures with metadata, filters, pagination, and sync from disk."""
     sync_captures_from_disk(store, catalog)
-    all_raw = catalog.list_captures()
+    # Filesystem and computed fields must be resolved before sorting and paging.
+    computed = sort_by in ("status", "review_status", "resolution")
+    rows, total_count, scenarios = catalog.capture_page(
+        scenario, query, review_status, sort_by, sort_desc, -1 if computed else limit, 0 if computed else offset)
     decisions = catalog.capture_review_decisions()
-    scenarios = sorted({row["scenario"] for row in all_raw if row["scenario"]})
-
-    captures: List[Dict[str, Any]] = []
-    for raw in all_raw:
-        cap_id = raw["capture_id"]
-        manifest = catalog.get_capture(cap_id)
-        if not manifest:
-            continue
-
-        decision = decisions.get(cap_id, "unreviewed")
-        if review_status and review_status != decision:
-            continue
-
-        # Check filters
-        if scenario and manifest.scenario != scenario:
-            continue
-        if query:
-            q_lower = query.lower()
-            text_corpus = f"{cap_id} {manifest.scenario or ''} {manifest.build or ''} {manifest.project_id}".lower()
-            if q_lower not in text_corpus:
-                continue
-
-        # Check video and duration
-        video_art = catalog.get_artifact(f"{cap_id}_video")
-        duration_ms = video_art.duration_ms if video_art else None
+    captures = []
+    for row in rows:
+        manifest = CaptureManifest.model_validate_json(row["manifest_json"])
+        cap_id = manifest.capture_id
         resolution = manifest.resolution
-        if not resolution and video_art and video_art.width and video_art.height:
-            resolution = (video_art.width, video_art.height)
-
-        # Status check
+        if not resolution and row["width"] and row["height"]:
+            resolution = (row["width"], row["height"])
         video_file = store.get_video_path(cap_id)
-        has_video = video_file is not None and video_file.is_file()
-        status = "completed" if has_video else "incomplete"
-
-        # Derived artifacts count
-        derived_arts = catalog.list_artifacts_for_capture(cap_id)
-        derived_count = len([a for a in derived_arts if a.kind != "video" or a.id != f"{cap_id}_video"])
-
-        # Events count
-        events = catalog.get_events(cap_id)
-
-        # Find thumbnail: first derived image or contact sheet or None
-        thumb_art = next((a for a in derived_arts if a.kind in ("contact_sheet", "image")), None)
-        thumbnail_id = thumb_art.id if thumb_art else None
-
+        status = "completed" if video_file and video_file.is_file() else "incomplete"
         captures.append({
             "capture_id": cap_id,
             "project_id": manifest.project_id,
@@ -141,31 +108,23 @@ def list_captures_service(
             "seed": manifest.seed,
             "created_at": manifest.created_at,
             "resolution": resolution,
-            "duration_ms": duration_ms,
+            "duration_ms": row["duration_ms"],
             "status": status,
-            "review_status": decision,
-            "events_count": len(events),
-            "derived_count": derived_count,
-            "thumbnail_artifact_id": thumbnail_id,
+            "review_status": decisions.get(cap_id, "unreviewed"),
+            "events_count": row["events_count"],
+            "derived_count": row["derived_count"],
+            "thumbnail_artifact_id": row["thumb"],
             "time_model": manifest.time_model,
         })
 
-    # Sort
-    def sort_key(item: Dict[str, Any]) -> Any:
-        val = item.get(sort_by)
-        if val is None:
-            return "" if isinstance(sort_by, str) else 0
-        return val
-
-    captures.sort(key=sort_key, reverse=sort_desc)
-    total_count = len(captures)
-    paginated = captures[offset : offset + limit]
-
+    if computed:
+        captures.sort(key=lambda row: row[sort_by] or (), reverse=sort_desc)
+        captures = captures[offset:offset + limit]
     return {
         "total": total_count,
         "offset": offset,
         "limit": limit,
-        "captures": paginated,
+        "captures": captures,
         "scenarios": scenarios,
     }
 

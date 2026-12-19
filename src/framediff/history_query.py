@@ -4,13 +4,14 @@ from collections import defaultdict
 import json
 from urllib.parse import urlencode
 
-from .history import ancestors, lookup, subjects_at
+from .history import ancestors, lookup, record_heads, subjects_at
 from .history_media import variant_key
 from .history_review import BranchView, observation_review
 
 
 def catalog_options(catalog):
     with catalog._get_connection() as conn:
+        conn.execute("BEGIN")
         projects = []
         for p in conn.execute("SELECT * FROM vh_projects ORDER BY project"):
             revs = [r[0] for r in conn.execute(
@@ -18,7 +19,8 @@ def catalog_options(catalog):
             refs = [dict(r) for r in conn.execute("SELECT name,kind,rev FROM vh_refs WHERE project=?", (p["project"],))]
             variants = [r[0] for r in conn.execute(
                 "SELECT DISTINCT variant FROM vh_observations WHERE project=? ORDER BY variant", (p["project"],))]
-            projects.append(dict(name=p["project"], id=p["id"], revisions=revs, refs=refs, variants=variants))
+            projects.append(dict(name=p["project"], id=p["id"], revisions=revs, refs=refs, variants=variants,
+                                 heads=record_heads(conn, p["project"])))
         return projects
 
 

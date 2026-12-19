@@ -12,8 +12,8 @@ from .capture_session import Marks, Target, ffmpeg_encoders
 from .history_media import passthrough_flags
 
 
-def query(*args):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=5,
+def query(*args, timeout=5):
+    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
                             env={**os.environ, "LC_ALL": "C"})
     if result.returncode:
         raise ValueError(result.stderr.strip() or f"{args[0]} could not query the selected X display")

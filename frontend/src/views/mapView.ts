@@ -12,8 +12,9 @@ export async function renderMapView(parent: HTMLElement, params: URLSearchParams
   const history = anchor("Visual history", "#/map?mode=history");
   const diff = anchor("Visual diff", url(new URLSearchParams(), {mode:"diff", project:params.get("project"),
     rev:params.get("rev"), variant:params.get("variant")}));
-  nav.append(routes, history, diff);
-  root.append(element("h1", "Visual map"), nav);
+  nav.append(routes, anchor("Playable replay", "#/replay"), history, diff,
+    anchor("Review", "#/review"), anchor("Activity", "#/activity"));
+  root.append(element("h1", params.get("mode") === "diff" ? "Overview" : "Visual map"), nav);
   parent.replaceChildren(root);
 
   const mode = params.get("mode");

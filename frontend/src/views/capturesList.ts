@@ -1,3 +1,4 @@
+import { anchor, read } from "./historyUi";
 import { html, identifier, reviewBadge, reviewLabels } from "../ui";
 import { api, CaptureSummary } from "../api";
 
@@ -16,7 +17,7 @@ export function renderCapturesList(container: HTMLElement) {
     <div class="container">
       <div style="display: flex; justify-content: space-between; align-items: center; margin-bottom: 20px; flex-wrap: wrap; gap: 12px;">
         <div>
-          <h1>Captures</h1>
+          <h1>Library</h1>
         </div>
         <div style="display: flex; gap: 10px; align-items: center;">
           <button id="refresh-btn" class="btn" title="Scan disk for newly completed captures">
@@ -29,7 +30,7 @@ export function renderCapturesList(container: HTMLElement) {
       <!-- Filters & Search Toolbar -->
       <div class="card" style="margin-bottom: 20px; padding: 12px;">
         <div style="display: flex; gap: 12px; align-items: center; flex-wrap: wrap;">
-          <input type="text" id="search-input" placeholder="Search capture ID, scenario, build..." style="flex: 1 1 240px;" />
+          <input type="text" id="search-input" aria-label="Search library" placeholder="Screens, events, build, branch, date, resolution…" style="flex: 1 1 240px;" />
           <select id="scenario-filter" aria-label="Scenario" style="flex: 0 1 180px;">
             <option value="">All Scenarios</option>
           </select>
@@ -45,6 +46,7 @@ export function renderCapturesList(container: HTMLElement) {
         </div>
       </div>
 
+      <div id="subject-matches" class="history-tools" aria-live="polite"></div>
       <!-- Captures List Container -->
       <div id="captures-content">
         <div style="text-align: center; padding: 40px; color: var(--text-muted);">Loading captures...</div>
@@ -63,8 +65,31 @@ export function renderCapturesList(container: HTMLElement) {
   const contentDiv = container.querySelector("#captures-content") as HTMLElement;
   const paginationDiv = container.querySelector("#pagination-controls") as HTMLElement;
 
+  const matches = container.querySelector<HTMLElement>("#subject-matches")!;
+  let pending: AbortController | undefined;
+  async function searchHistory(term: string) {
+    pending?.abort();
+    matches.replaceChildren();
+    if (!term) return;
+    const status = term.toLowerCase();
+    if (["changed","unchanged","missing","uncovered"].includes(status)) {
+      matches.append(anchor("Show " + status + " subjects", "#/map?mode=history&view=list&status=" + status));
+    }
+    const controller = pending = new AbortController();
+    try {
+      const subjects = await read<{label:string; address:string}[]>(
+        "query/find?" + new URLSearchParams({text:term}), controller.signal);
+      if (!controller.signal.aborted) {
+        matches.append(...subjects.map(item => anchor(item.label, item.address)));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) matches.append("Subject search unavailable");
+    }
+  }
+
   async function loadData(): Promise<void> {
     const id = ++requestId;
+    void searchHistory(query.trim());
     try {
       const res = await api.listCaptures({
         scenario: selectedScenario || undefined,

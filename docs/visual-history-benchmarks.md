@@ -20,6 +20,23 @@ python tests/benchmarks/history_scale.py /path/to/fresh-corpus --browser-framedi
 
 Warm service measurements use 30 calls each. Browser navigation uses 10 changes of the selected flow. The first filtered browser view rendered in 315.8 ms. The first metadata query in the measurement process took 3.39 ms. PNG generation took 1.85 ms and the first approved clip took 139.62 ms. The operating-system file cache was not explicitly cleared. Four workers completed 16 concurrent ingests with 16 distinct observation IDs in 88.15 ms. Sampled peak storage was 160,878,174 bytes.
 
+### December 19 working tree
+
+A second run used Linux x86_64, Python 3.10.21, SQLite 3.53.1 and headless Chrome 159 with the same corpus shape. The Inspector reuses one map while the revision, variant and record heads remain unchanged. The first filtered view took 315.5 ms. The ten subsequent flow switches measured time to a usable link. They do not wait for all thumbnails to decode.
+
+| Operation | Samples | Mean | p95 |
+| --- | ---: | ---: | ---: |
+| CLI process through `--version` | 30 | 94.92 ms | 98.90 ms |
+| Subject search | 30 | 4.44 ms | 5.10 ms |
+| Cached PNG preview | 30 | 0.98 ms | 1.09 ms |
+| Opaque 1080p pixel difference | 30 | 15.65 ms | 16.13 ms |
+| Branch diff page | 30 | 42.06 ms | 46.94 ms |
+| Full Inspector map payload | 30 | 120.05 ms | 142.56 ms |
+| Warm browser map navigation | 10 | 32.07 ms | 56.30 ms |
+| Warm browser review navigation | 10 | 94.97 ms | 107.10 ms |
+
+Search matched subject metadata across 1,000 subjects in the 100,000-observation corpus. Pixel timing covers two decoded RGBA images with a 320 × 240 changed rectangle. It excludes decoding, connected regions, diagnostics and artifact publication. The full map payload exceeds 100 ms. These samples do not measure game frame rate, native capture cost, or seeking across many distinct videos.
+
 ## Same task with three toolsets
 
 On November 22, 2026, three independent GPT‑6.2 Astra high sessions investigated the same generated project with a six-minute time limit and identical ground truth. The ordinary tools and 0.2.0 sessions had the recording, revision, and approval sidecars. The 0.9.0 session used its corresponding indexed history. The fixture preparer generated the media, sidecars and annotations and imported both versions in 2.40 seconds total. It did not measure human annotation effort.

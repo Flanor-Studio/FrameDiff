@@ -13,9 +13,12 @@ import subprocess
 from time import perf_counter, sleep
 from urllib.request import urlopen
 
+from PIL import Image
+
 from framediff.history import new_id
 from framediff.history_media import digest, packed, publish_file
 from framediff.history_models import Submission
+from framediff.history_pixels import _pixel_delta
 from framediff.history_query import resolve
 from framediff.history_reader import HistoryClient
 from framediff.history_review import ReviewChange, review
@@ -96,7 +99,7 @@ def measure(action, repeat):
         action()
         values.append(1000 * (perf_counter() - start))
     values.sort()
-    return dict(samples=repeat, p50_ms=round(values[(repeat - 1) // 2], 3),
+    return dict(samples=repeat, mean_ms=round(sum(values) / repeat, 3), p50_ms=round(values[(repeat - 1) // 2], 3),
                 p95_ms=round(values[max(0, (repeat * 95 + 99) // 100 - 1)], 3))
 
 
@@ -136,6 +139,7 @@ def run(root, executable, repeat):
         "review_items_page": measure(lambda: client.review_items(branch="main"), repeat),
         "history_page": measure(lambda: client.history("screen-0001", rev="main", limit=12,
                                                       cursor=at["next_cursor"]), repeat),
+        "search": measure(lambda: client.search("screen-0001", rev="main"), repeat),
         "filtered_map": measure(lambda: client.map(rev="main", flow="flow-0"), repeat),
         "inspector_map_payload": measure(lambda: resolve(h, "main"), repeat),
         "branch_diff": measure(lambda: client.changes(head="main", base="release", flow="flow-0"), repeat),
@@ -144,7 +148,14 @@ def run(root, executable, repeat):
         "first_clip": measure(lambda: client.evidence("screen-0000", rev="candidate", variant=variant, branch="main",
                                                        against="approved", format="clip"), 1),
     }
+    baseline = Image.new("RGBA", (1920, 1080), "black")
+    candidate = baseline.copy()
+    candidate.paste("white", (0, 0, 320, 240))
+    mask = Image.new("L", baseline.size, 255)
+    assert _pixel_delta(baseline, candidate, mask, 0)[1] == 320 * 240
+    results["opaque_pixel_delta_1080p"] = measure(lambda: _pixel_delta(baseline, candidate, mask, 0), repeat)
     if executable:
+        results["cli_version"] = measure(lambda: subprocess.check_output([executable, "--version"]), repeat)
         results["interactive_filtered_map"] = browser_timing(root, executable)
     def ingest(index):
         return submit(client, "candidate", submission=f"benchmark-write-{index}", observations=[

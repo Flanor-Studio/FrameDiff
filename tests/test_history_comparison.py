@@ -158,12 +158,14 @@ def interval(history, revision, capture_id, *, parent=None, at_ms=0):
 def test_independent_input_anchors_expose_delay_and_recovery_in_identical_endpoints(history):
     before = interval(history, "base", capture(history, "old", [3, 4], 100))
     after = interval(history, "head", capture(history, "new", [6, 7], 200), parent="base")
-    report = compare_motion(history, before, after, event="fire")
+    report = compare_motion(history, before, after, event="fire", trajectory=True)
+    assert report["before"]["change_centroids"][0] == dict(x=8, y=8, aligned_ms=200, ordinal=3)
     assert report["status"] == "observed" and report["onset_delta_ms"] == 200
     assert report["before"]["anchor_ms"] == 100 and report["after"]["anchor_ms"] == 200
     assert report["after"]["onset_ms"] == 400 and report["after"]["duration_ms"] == 200
     assert report["after"]["recovery_ms"] == 600 and report["after"]["onset_range_ms"] == [300, 400]
     for side in (report["before"], report["after"]):
+        assert side["recorded_pacing"]["p95_ms"] == 100
         assert side["anchor"]["basis"] == "video_relative_event"
         assert side["frames"][0]["pixel_hash"] == side["frames"][-1]["pixel_hash"]
         assert side["media_url"] and side["sampling_gaps"] == []
@@ -222,3 +224,16 @@ def test_motion_onset_is_scoped_to_the_marked_effect(history):
     assert report["status"] == "observed" and report["onset_delta_ms"] == 200
     assert report["before"]["onset_ms"] == 400
     assert report["after"]["onset_ms"] == 600
+
+
+def test_first_observed_slowdown_skips_gaps_and_survives_revert(history):
+    from framediff.history_motion import first_slowdown
+
+    interval(history, "base", capture(history, "start", [3, 4], 100))
+    submit(history, "gap", parents=["base"])
+    interval(history, "slow", capture(history, "delayed", [6, 7], 200), parent="gap")
+    interval(history, "fixed", capture(history, "reverted", [3, 4], 100), parent="slow")
+    result = first_slowdown(history, "flash", "base", "fixed", "fire", 150)
+    assert result["first_observed"] == "slow" and result["last_known_good"] == "base"
+    assert result["gaps"] == [dict(revision="gap", reason="missing_interval")]
+    assert result["onset_delta_ms"] == 200

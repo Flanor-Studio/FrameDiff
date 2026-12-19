@@ -13,7 +13,7 @@ class Input(BaseModel):
 
 
 class SubjectChange(Input):
-    op: Literal["create", "rename", "alias", "retire", "relink", "split", "merge", "adopt", "declare"] = "create"
+    op: Literal["create", "rename", "alias", "retire", "relink", "split", "merge", "adopt", "declare", "ensure_screen"] = "create"
     subject: str | None = None
     source_revision: str | None = None
     key: str | None = None

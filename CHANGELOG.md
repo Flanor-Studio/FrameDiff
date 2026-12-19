@@ -5,6 +5,22 @@ All notable changes to FrameDiff will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.3.0] - 2026-12-19
+
+### Added
+
+- Start a project with `framediff init` and record a Linux window without specifying a revision. Named marks create reusable screen subjects and recordings include Git context when available.
+- Inspect indexed evidence with `changes`, `find`, `inspect SUBJECT` and `compare SUBJECT --base REV`. Connect agents through the optional read-only `framediff mcp` server.
+- Run `framediff verify --against REV` for a paginated CI check with configurable failure conditions, pixel policies and optional standalone HTML reports.
+- Trace the first observed response delay with `history slowdown`. Inspect recorded frame intervals, aligned playback and plots of the center of visual changes.
+- Compare stills with adjustable overlays, a draggable split and a global luminance similarity score.
+
+### Changed
+
+- Open the Inspector on Overview with changes, missing coverage and a selectable baseline. Navigate through Explore, Compare, History and Library.
+- Load map thumbnails on demand and reuse the current map until the revision, variant or history changes.
+- Search the Library by screen, event, metadata, date or resolution and page capture results in SQLite.
+
 ## [0.2.0] - 2026-12-06
 
 - Add `framediff update` to install the latest stable GitHub release.
