@@ -72,7 +72,17 @@ def capture_target(args, provider):
     if monitor and args.target != "monitor":
         raise ValueError("--monitor requires --target monitor")
     if provider.name == "x11" and args.target == "window" and window_id is None and not args.capabilities:
-        raise ValueError("Choose an X11 window with --window-id ID")
+        if getattr(args, "rev", None) or not os.isatty(0):
+            raise ValueError("Choose an X11 window with --window-id ID")
+        from .x11_provider import query
+        import re
+        import sys
+        print("Click the game window to record", file=sys.stderr, flush=True)
+        selection = query("xwininfo", "-display", display or os.environ.get("DISPLAY", ""), timeout=60)
+        match = re.search(r"Window id: (0x[0-9a-fA-F]+)", selection)
+        if not match or not int(match[1], 16):
+            raise ValueError("Could not select window. Use --window-id ID")
+        window_id = int(match[1], 16)
     return Target(args.target, display, window_id, monitor)
 
 
@@ -107,8 +117,41 @@ def record(args, config, store, catalog):
     if args.capabilities:
         return dict(provider=provider.name, clock=provider.clock, audio=False,
                     formats=dict(still="image/png", clip="video/mp4"), **provider.capabilities(target))
+    options = dict(revision=args.rev)
     if not args.rev:
-        raise ValueError("Recording requires --rev")
+        from .history_cli import git_build, git
+        try:
+            git(args.root, "rev-parse", "--verify", "HEAD")
+        except (FileNotFoundError, subprocess.CalledProcessError):
+            options = dict(revision=store.generate_capture_id(), branch="local")
+            with catalog._get_connection() as conn:
+                parent = conn.execute("SELECT rev FROM vh_refs WHERE project=? AND kind='branch' AND name='local'",
+                                      (config.project_id,)).fetchone()
+                if parent:
+                    options["parents"] = [parent[0]]
+        else:
+            build, branch = git_build(args.root, store.base_dir)
+            commit, dirty = build["commit"], build["dirty_digest"]
+            parents = [commit] if dirty else build["parents"]
+            options = dict(revision=f"{commit}-dirty-{dirty}" if dirty else commit,
+                           parents=parents, build=build, branch=branch)
+            if len(parents) > 1:
+                options["map_parent"] = parents[0]
+
+    def publish_marks(marks):
+        history = VisualHistory(store, catalog, config.project_id)
+        declarations = []
+        ancestors = None
+        if not args.rev:
+            from .history_cli import git_ancestors
+            declarations = [dict(op="ensure_screen", key=name, kind="screen")
+                            for name in dict.fromkeys(mark.subject for mark in marks)]
+            if options.get("build"):
+                def ancestors(indexed):
+                    return git_ancestors(args.root, options["build"], submission, indexed)
+        submission = Submission(**options, subjects=declarations, observations=marks)
+        return history.apply(submission, stage, git_ancestors=ancestors)
+
     with tempfile.TemporaryDirectory(dir=store.staging_dir) as temp:
         stage = Path(temp)
         report = provider.acquire(stage, target, bool(quick_still))
@@ -123,14 +166,14 @@ def record(args, config, store, catalog):
         if quick_still:
             mark = Mark(subject=quick_still, file=str(stage / "still.png"),
                         method=f"{provider.name}_still", provenance=provenance)
-            history = VisualHistory(store, catalog, config.project_id)
-            return history.apply(Submission(revision=args.rev, observations=[mark]), stage)
+            return publish_marks([mark])
         stream, video = stage / provider.stream_file, stage / "video.mp4"
         index = prepare_video(stream, video, report["pts_ns"])
         capture = store.generate_capture_id()
         manifest = CaptureManifest(capture_id=capture, project_id=config.project_id,
                                    time_sync=TimeSync(event_clock="video_relative"),
-                                   metadata=provenance,
+                                   metadata=dict(provenance, revision=options["revision"], branch=options.get("branch")),
+                                   build=options.get("build", {}).get("commit"),
                                    frames=[dict(frame_index=f.ordinal, source_pts_ns=pts,
                                                 encoded_pts_ms=index.relative_ms_for_ordinal(f.ordinal))
                                            for f, pts in zip(index.frames, report["pts_ns"])])
@@ -156,9 +199,10 @@ def record(args, config, store, catalog):
         events_path = stage / "events.jsonl"
         events_path.write_text("".join(json.dumps(event) + "\n" for event in events), encoding="utf-8")
         publish_ingest(store, catalog, video, manifest, events_path=events_path)
-        history = VisualHistory(store, catalog, config.project_id)
+        if not marks and not args.rev:
+            marks.append(Mark(subject="recording", capture=capture, at_ms=0, method=f"{provider.name}_mark"))
         try:
-            receipt = history.apply(Submission(revision=args.rev, observations=marks), stage)
+            receipt = publish_marks(marks)
         except ValueError as exc:
             raise ValueError(f"Recording saved as {capture}. Could not apply marks: {exc}") from exc
         return dict(capture=capture, **receipt)

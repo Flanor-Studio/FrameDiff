@@ -53,7 +53,8 @@ async function main() {
       })`));
     }
     review.sort((a, b) => a - b);
-    console.log(JSON.stringify({review_p50_ms: review[4], review_p95_ms: review[9], review_samples: review.length,
+    const mean = values => values.reduce((sum, value) => sum + value, 0) / values.length;
+    console.log(JSON.stringify({warm_mean_ms: mean(warm), review_mean_ms: mean(review), review_p50_ms: review[4], review_p95_ms: review[9], review_samples: review.length,
       browser: await page.eval("navigator.userAgent"), first_ms: cold,
       warm_p50_ms: warm[4], warm_p95_ms: warm[9], warm_samples: warm.length}));
     page.ws.close();

@@ -53,6 +53,7 @@ def test_native_pixel_policies_repeats_and_incompatible_viewports(tmp_path):
           channel_tolerance=0, allowed_changed_ratio=0.04)])
     result = pixels(crop=True)
     assert result["dimensions"] == [5, 6] and result["changed_pixels"] == 0
+    assert result["global_luminance_ssim"] == pytest.approx(1)
     assert result["masked_pixels"] == 1 and not result["nominate_for_review"]
     assert result["policy"]["reason"] == "Known particle area"
     apply(revision="two", policies=[dict(subject="game", reason="Tolerate isolated particles",

@@ -50,10 +50,16 @@ def lookup(subjects, name):
     return matches[0]
 
 
-def change_subjects(subjects, changes, donors):
+def change_subjects(subjects, changes, donors, project_id):
     updated = {}
     for change in changes:
         op = change.op
+        if op == "ensure_screen":
+            if not change.key or change.kind != "screen":
+                raise ValueError("Automatic screens require a key and screen kind")
+            if any(change.key in (s["id"], s["key"], *s["aliases"]) for s in subjects.values()):
+                continue
+            op = "create"
         if op == "declare":
             if not change.key or not change.kind:
                 raise ValueError("A declaration requires a key and kind")
@@ -84,7 +90,12 @@ def change_subjects(subjects, changes, donors):
                 raise ValueError(f"{op} creates a new subject and accepts no existing subject ID")
             if not change.key or not change.kind:
                 raise ValueError("Creating a subject requires key and kind")
-            item = dict(id=new_id("sub"), key=change.key, label=change.key, kind=change.kind,
+            # Independent dirty snapshots of the same game share automatic screen identities.
+            sid = ("sub_" + digest([project_id, change.key])[:32]
+                   if change.op == "ensure_screen" else new_id("sub"))
+            if sid in subjects:
+                raise ValueError("Automatic screen key conflicts with an existing subject")
+            item = dict(id=sid, key=change.key, label=change.key, kind=change.kind,
                         flow="", aliases=[], inside=[], predecessors=[], retired=False, status="authored")
             if op in ("merge", "split"):
                 predecessors = [lookup(subjects, n)["id"] for n in (change.predecessors or [])]
@@ -557,7 +568,9 @@ class VisualHistory:
         donors = {source: subjects_at(conn, p, source) for source in
                   {change.source_revision for change in sub.subjects if change.op == "adopt"}
                   if source in revision_data["parents"] and source != revision_data["map_parent"]}
-        changed = change_subjects(subjects, sub.subjects, donors)
+        project = conn.execute("SELECT id FROM vh_projects WHERE project=?", (p,)).fetchone()
+        project_id = project[0] if project else new_id("project")
+        changed = change_subjects(subjects, sub.subjects, donors, project_id)
         policies = prepare_policies(sub.policies, subjects, rev)
         run = new_id("run")
         for obs in prepared:
@@ -591,7 +604,6 @@ class VisualHistory:
             subject = assignments.get(decision.observation, found["subject"])
             decisions.append(dict(**decision.model_dump(), id=new_id("decision"), revision=rev, created_at=created,
                                   subject=subject, variant_key=found["variant"]))
-        project = conn.execute("SELECT id FROM vh_projects WHERE project=?", (p,)).fetchone()
         parents_of_record = record_heads(conn, p)
         sequence = conn.execute("SELECT coalesce(max(sequence),0)+1 FROM vh_records").fetchone()[0]
         schema_version = 3 if review or policies else 2
@@ -602,7 +614,7 @@ class VisualHistory:
         if annotation:
             schema_version = 6
         return dict(schema_version=schema_version, id=new_id("record"), sequence=sequence, project=p,
-                    project_id=project[0] if project else new_id("project"), revision=rev,
+                    project_id=project_id, revision=rev,
                     record_parents=parents_of_record, created_at=created, new_revision=new_revision,
                     revision_data=revision_data, branch=sub.branch, release=sub.release, subjects=changed,
                     observations=prepared, decisions=decisions, corrections=corrections,

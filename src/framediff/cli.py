@@ -297,7 +297,17 @@ def handle_audio(args: argparse.Namespace) -> None:
 
 def handle_inspect(args: argparse.Namespace) -> None:
     """Inspect runtime objects recorded in bundle or query actual live runtime or source declarations."""
-    root, config, store, _ = get_environment(args.project_dir)
+    root, config, store, catalog = get_environment(args.project_dir)
+    if args.capture and not (args.object or args.scope or args.live) and (
+        args.rev or args.variant or not catalog.get_capture(args.capture)
+    ):
+        from framediff.history_reader import HistoryClient
+        from framediff.quick import inspect_subject
+
+        result = inspect_subject(HistoryClient(root), args.capture, args.rev, args.variant)
+        print_response(CommandResponse(data=result))
+    if args.rev or args.variant:
+        raise ValueError("Use inspect SUBJECT --rev REV for visual history")
 
     scope = args.scope
     if not scope:
@@ -506,6 +516,15 @@ def create_parser() -> argparse.ArgumentParser:
 
     from framediff.history_cli import add_parsers
     add_parsers(subparsers)
+    subparsers.add_parser("mcp", help="Serve local evidence tools over stdio with the optional mcp package")
+    subparsers.add_parser("init", help="Initialize local storage and project configuration")
+    verify = subparsers.add_parser("verify", help="Check indexed evidence against a revision or first parent")
+    verify.add_argument("--against")
+    verify.add_argument("--head")
+    verify.add_argument("--variant")
+    verify.add_argument("--html", type=Path, help="Write a new standalone evidence report")
+    verify.add_argument("--fail-on", nargs="+", choices=["changed", "missing", "new", "none"],
+                        default=["changed", "missing", "new"])
     subparsers.add_parser("update", help="Install the latest stable FrameDiff release")
 
     # framediff ui [--project PATH] [--port PORT] [--no-open]
@@ -571,6 +590,8 @@ def create_parser() -> argparse.ArgumentParser:
     # framediff inspect [capture] --object <name> [--scope recorded|live|source] [--live]
     p_insp = subparsers.add_parser("inspect", help="Inspect runtime objects (recorded, live, or source declaration)")
     p_insp.add_argument("capture", nargs="?", help="Capture ID (required for recorded runtime scope)")
+    p_insp.add_argument("--rev", help="Visual subject revision")
+    p_insp.add_argument("--variant")
     p_insp.add_argument("--scope", choices=["recorded", "live", "source"], help="Inspection scope: recorded, live, or source")
     p_insp.add_argument("--object", help="Runtime object identifier to inspect")
     p_insp.add_argument("--live", action="store_true", help="Alias for --scope live")
@@ -578,7 +599,10 @@ def create_parser() -> argparse.ArgumentParser:
     # framediff compare <before> <after> [--event <name>] [--at-ms <ms>]
     p_cmp = subparsers.add_parser("compare", help="Event-aligned comparison artifacts")
     p_cmp.add_argument("before", help="Before Capture ID")
-    p_cmp.add_argument("after", help="After Capture ID")
+    p_cmp.add_argument("--base", help="Compare a visual subject against this revision")
+    p_cmp.add_argument("--head")
+    p_cmp.add_argument("--variant")
+    p_cmp.add_argument("after", nargs="?", help="After Capture ID")
     anchor = p_cmp.add_mutually_exclusive_group()
     anchor.add_argument("--event", help="Gameplay event name to align comparison on")
     anchor.add_argument("--at-ms", type=int, help="Manual timestamp in ms for both captures")
@@ -609,6 +633,20 @@ def main(argv: Optional[List[str]] = None) -> None:
     setup_logging(args.verbose)
 
     try:
+        if args.command == "init":
+            from framediff.store import CONFIG_FILENAMES
+
+            root, config, store, _ = get_environment(args.project_dir)
+            if store.base_dir == root / ".framediff":
+                ignore = store.base_dir / ".gitignore"
+                if not ignore.exists():
+                    with ignore.open("x", encoding="utf-8") as output:
+                        output.write("*\n")
+            if not (root / ".git").exists() and not any((root / name).exists() for name in CONFIG_FILENAMES):
+                with (root / "observer.json").open("x", encoding="utf-8") as output:
+                    json.dump(dict(project_id=config.project_id, artifact_dir=config.artifact_dir), output)
+                    output.write("\n")
+            print_response(CommandResponse(data=dict(project=config.project_id, storage=str(store.base_dir))))
         if args.command == "update":
             from framediff.update import update
 
@@ -621,12 +659,29 @@ def main(argv: Optional[List[str]] = None) -> None:
             from framediff.history_maintenance import restore_project
 
             print_response(CommandResponse(data=restore_project(args.archive, args.destination)))
-        elif args.command in ("map", "history", "observe", "record", "changes", "diff", "search", "neighbors", "evidence"):
+        elif args.command in ("verify", "mcp") or (args.command == "compare" and args.base is not None):
+            from framediff.history_reader import HistoryClient
+            from framediff.quick import compare_subject, verify
+
+            reader = HistoryClient(args.project_dir)
+            if args.command == "mcp":
+                from framediff.agent import serve
+                return serve(reader)
+            if args.command == "verify":
+                result = verify(reader, args.against, args.head, args.variant, args.fail_on, args.html)
+            else:
+                if (args.after or args.no_clip or args.no_diff or any(value is not None for value in
+                        (args.at_ms, args.sim_tick, args.before_ms, args.after_ms, args.before_occurrence, args.after_occurrence))):
+                    raise ValueError("Use compare SUBJECT --base REV [--head REV] [--event NAME]")
+                result = compare_subject(reader, args.before, args.base, args.head, args.variant, args.event, args.occurrence)
+            code = result.get("exit_code", 0)
+            print_response(CommandResponse(ok=not code, data=result), exit_code=code)
+        elif args.command in ("find", "map", "history", "observe", "record", "changes", "diff", "search", "neighbors", "evidence"):
             from framediff.history_cli import run
             from framediff.history_reader import HistoryQueryError
             from framediff.history_review import ReviewConflict
 
-            _, config, store, catalog = get_environment(args.project_dir)
+            args.root, config, store, catalog = get_environment(args.project_dir)
             try:
                 result = run(args, config, store, catalog)
                 action = getattr(args, "action", None)
@@ -677,6 +732,8 @@ def main(argv: Optional[List[str]] = None) -> None:
         elif args.command == "inspect":
             handle_inspect(args)
         elif args.command == "compare":
+            if not args.after or args.head or args.variant:
+                raise ValueError("Use compare BEFORE AFTER or compare SUBJECT --base REV")
             handle_compare(args)
         elif args.command == "assets":
             handle_assets(args)
