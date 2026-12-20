@@ -125,7 +125,7 @@ def resolve(history, revision=None, variant=None, subject=None, branch=None):
                 previous = next((o for o in relevant if o["revision"] != rev and
                                  o["variant_key"] == obs["variant_key"]), None)
                 if previous:
-                    change = "unchanged" if previous["visual_digest"] == obs["visual_digest"] else "changed"
+                    change = "unchanged" if history.media.same_visual(previous, obs) else "changed"
 
             row = dict(**item, project=p, project_id=project_id, revision=rev, coverage=coverage, change=change,
                        match=match, observation=obs, count=counts[item["id"]],

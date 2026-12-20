@@ -1,5 +1,6 @@
 """Loopback Inspector routes for visual history and review."""
 
+import os
 from pathlib import Path
 from typing import Callable, Optional
 
@@ -23,6 +24,7 @@ from .store import load_project_config
 
 
 class StatusApproveRequest(BaseModel):
+    variant: dict | str | None = None
     subjects: Optional[list[str]] = None
     all: bool = False
     head: Optional[str] = None
@@ -58,8 +60,8 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
         if on_change is not None:
             on_change()
 
-    def service(project):
-        return VisualHistory(store, catalog, project or default_project)
+    def service(project, *, recover=False):
+        return VisualHistory(store, catalog, project or default_project, recover=recover)
 
     def query(project, method, *args, **kwargs):
         try:
@@ -126,11 +128,12 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
         return query(project, "review_items", branch=branch, rev=rev, variant=variant, text=text,
                      record=record, observation=observation, limit=limit, cursor=cursor)
 
+    @router.head("/artifacts/{artifact_id}", include_in_schema=False)
     @router.get("/artifacts/{artifact_id}")
     def get_query_artifact(artifact_id: str, project: str | None = None):
         try:
             path, meta = query_artifact(service(project), artifact_id)
-            return Response(path.read_bytes(), media_type=meta["mime"])
+            return FileResponse(path, media_type=meta["mime"])
         except (HistoryQueryError, OSError) as exc:
             raise HTTPException(404, {"code": "artifact_not_found", "message": str(exc)}) from exc
 
@@ -160,7 +163,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
     @router.post("/subject")
     def edit(change: SubjectChange, project: str, rev: str):
         try:
-            res = service(project).apply(Submission(revision=rev, subjects=[change]), store.base_dir)
+            res = service(project, recover=True).apply(Submission(revision=rev, subjects=[change]), store.base_dir)
             _notify()
             return res
         except ValueError as exc:
@@ -169,7 +172,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
     @router.post("/assignment")
     def correct_assignment(change: AssignmentCorrection, project: str, rev: str):
         try:
-            res = service(project).apply(Submission(revision=rev, corrections=[change]), store.base_dir)
+            res = service(project, recover=True).apply(Submission(revision=rev, corrections=[change]), store.base_dir)
             _notify()
             return res
         except ValueError as exc:
@@ -178,7 +181,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
     @router.get("/compare")
     def compare(subject: str, head: str, project: str | None = None, base: str | None = None,
                 mode: str = "pair", variant: str | None = None, branch: str | None = None,
-                crop: bool = False, head_observation: str | None = None, base_observation: str | None = None, regions: bool = False):
+                crop: bool | None = None, head_observation: str | None = None, base_observation: str | None = None, regions: bool = False):
         try:
             return compare_with_pixels(service(project), subject, head, base=base, mode=mode,
                                        variant=variant, branch=branch, crop=crop, head_observation=head_observation,
@@ -200,7 +203,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
     @router.post("/policy")
     def save_policy(policy: PixelPolicy, project: str, rev: str):
         try:
-            res = service(project).apply(Submission(revision=rev, policies=[policy]), store.base_dir)
+            res = service(project, recover=True).apply(Submission(revision=rev, policies=[policy]), store.base_dir)
             _notify()
             return res
         except ValueError as exc:
@@ -234,7 +237,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
     @router.post("/review")
     def submit_review(change: ReviewChange, branch: str, rev: str, project: str | None = None):
         try:
-            res = review(service(project), branch, rev, change)
+            res = review(service(project, recover=True), branch, rev, change)
             _notify()
             return res
         except ReviewConflict as exc:
@@ -268,7 +271,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
         if not 1 <= len(request_id) <= 120:
             raise HTTPException(400, "Invalid annotation request ID")
         try:
-            history = service(project)
+            history = service(project, recover=True)
             rev = history.observation(change.observation)["revision"]
             res = history.apply(Submission(revision=rev, annotation=change, submission="annotation:" + request_id),
                                 store.base_dir)["annotation"]
@@ -289,6 +292,7 @@ def history_router(store, catalog, default_project, *, on_change: Optional[Calla
         except (ValueError, OSError) as exc:
             raise HTTPException(404, str(exc)) from exc
 
+    @router.head("/observations/{observation_id}/media", include_in_schema=False)
     @router.get("/observations/{observation_id}/media")
     def media(observation_id: str, project: str | None = None, frame: int | None = None, crop: bool = False):
         try:
@@ -319,8 +323,8 @@ def status_router(
     """Unified Git-like status, approval, retirement, and snapshot API routes."""
     router = APIRouter(prefix="/api/v1")
 
-    def service(project: Optional[str]):
-        return VisualHistory(store, catalog, project or default_project)
+    def service(project: Optional[str], *, recover=False):
+        return VisualHistory(store, catalog, project or default_project, recover=recover)
 
     def _notify():
         if on_change is not None:
@@ -352,9 +356,10 @@ def status_router(
     def post_status_approve(req: StatusApproveRequest):
         try:
             res = approve_subjects(
-                service(req.project),
+                service(req.project, recover=True),
                 subjects=req.subjects,
                 approve_all=req.all,
+                variant=req.variant,
                 head=req.head,
                 branch=req.branch,
                 reviewer=req.reviewer,
@@ -371,7 +376,7 @@ def status_router(
     def post_status_retire(req: StatusRetireRequest):
         try:
             res = retire_subject(
-                service(req.project),
+                service(req.project, recover=True),
                 req.subject,
                 head=req.head,
                 branch=req.branch,
@@ -391,6 +396,19 @@ def status_router(
                 400,
                 "No capture source configured in framediff.json. Configure capture.source_dir or web steps first.",
             )
+        snapshot_target: Optional[Path] = None
+        if use_web:
+            from .web_capture import validate_web_capture_config
+            try:
+                validate_web_capture_config(cfg.capture, base_url_override=req.url)
+            except ValueError as exc:
+                raise HTTPException(400, str(exc)) from exc
+        else:
+            project_root = Path(root).resolve()
+            source = req.path if req.path is not None else cfg.capture.source_dir
+            snapshot_target = (project_root / source).resolve()
+            if not snapshot_target.is_relative_to(project_root):
+                raise HTTPException(403, "Snapshot path must stay inside the project root")
 
         def _run_snapshot():
             from .snapshot import snapshot_path
@@ -401,6 +419,7 @@ def status_router(
                 op_id,
                 "snapshot",
                 caller="ui",
+                owner_pid=os.getpid(),
                 project_id=cfg.project_id,
                 inputs=req.model_dump(exclude_none=True),
             )
@@ -422,7 +441,7 @@ def status_router(
                         cfg,
                         store,
                         catalog,
-                        path=Path(req.path) if req.path else None,
+                        path=snapshot_target,
                         rev=req.rev,
                         branch=req.branch,
                         retire_missing=req.retire_missing,

@@ -57,11 +57,11 @@ def test_pair_tracks_first_observed_even_if_reverted_at_tip(history):
     assert gap["first_observed_change"] == change
 
 
-def test_first_observed_change_preserves_differing_run_at_same_commit(history):
+def test_first_observed_change_uses_latest_run_at_same_commit(history):
     screen(history, "base", [], 0, subjects=[dict(key="results", kind="screen")])
-    first = screen(history, "noisy", ["base"], 250)
+    screen(history, "noisy", ["base"], 250)
     screen(history, "noisy", ["base"], 0)
-    screen(history, "head", ["noisy"], 255)
+    first = screen(history, "head", ["noisy"], 255)
     pair = compare_revisions(history, "results", "head", base="base")
     assert pair["first_observed_change"]["observation"] == first["observations"][0]
 
@@ -127,7 +127,7 @@ def test_candidate_against_reference_uses_approved_artifact_across_branch_tips(h
     assert pair["first_observed_change"]["revision"] == "feature1"
 
 
-def capture(history, name, active, anchor, *, drop=None, simulation=False):
+def capture(history, name, active, anchor, *, drop=None, simulation=False, pts_offset=0):
     video = history.store.base_dir / f"{name}.mp4"
     frames = b"".join(bytes([255 if i in active else 0]) * 16 * 16 * 3 for i in range(10))
     command = ["ffmpeg", "-v", "error", "-f", "rawvideo", "-pix_fmt", "rgb24", "-s", "16x16",
@@ -136,7 +136,7 @@ def capture(history, name, active, anchor, *, drop=None, simulation=False):
         command.extend(["-vf", f"select='not(eq(n,{drop}))'"])
     subprocess.run([*command, *passthrough_flags(), "-c:v", "libx264rgb", "-crf", "0", str(video)],
                    input=frames, check=True)
-    sim = dict(frames=[dict(frame_index=i, sim_tick=i, sim_time_ms=i * 10, encoded_pts_ms=i * 100)
+    sim = dict(frames=[dict(frame_index=i, sim_tick=i, sim_time_ms=i * 10, encoded_pts_ms=i * 100 + pts_offset)
                        for i in range(10)], time_model={"model": "decoupled_fixed_timestep"}) if simulation else {}
     sync = TimeSync(event_clock="simulation" if simulation else "video_relative")
     manifest = CaptureManifest(capture_id=name, project_id=history.project, time_sync=sync, **sim)
@@ -231,9 +231,39 @@ def test_first_observed_slowdown_skips_gaps_and_survives_revert(history):
 
     interval(history, "base", capture(history, "start", [3, 4], 100))
     submit(history, "gap", parents=["base"])
-    interval(history, "slow", capture(history, "delayed", [6, 7], 200), parent="gap")
+    submit(history, "no-clock", parents=["gap"], observations=[
+        dict(subject="flash", file="start.mp4", event="fire", at_ms=0, end_ms=900)])
+    delayed = capture(history, "delayed", [6, 7], 200)
+    interval(history, "slow", delayed, parent="no-clock")
+    submit(history, "slow", observations=[
+        dict(subject="flash", capture=delayed, event="other", at_ms=0, end_ms=900),
+        dict(subject="flash", capture=delayed, region=[0, 0, 8, 8], at_ms=0, end_ms=900)])
     interval(history, "fixed", capture(history, "reverted", [3, 4], 100), parent="slow")
     result = first_slowdown(history, "flash", "base", "fixed", "fire", 150)
     assert result["first_observed"] == "slow" and result["last_known_good"] == "base"
-    assert result["gaps"] == [dict(revision="gap", reason="missing_interval")]
+    missing, unaligned = result["gaps"]
+    assert missing == dict(revision="gap", reason="missing_interval")
+    assert unaligned["revision"] == "no-clock" and "no recorded event clock" in unaligned["reason"]
     assert result["onset_delta_ms"] == 200
+
+
+def test_mapped_anchor_rounding_preserves_pre_event_baseline(history):
+    before = interval(history, "base", capture(history, "old", [5], 50, simulation=True, pts_offset=0.4), at_ms=500)
+    after = interval(history, "head", capture(history, "new", [6], 50, simulation=True, pts_offset=0.4),
+                     parent="base", at_ms=500)
+    report = compare_motion(history, before, after, event="fire")
+    assert report["status"] == "observed" and report["onset_delta_ms"] == 10
+    assert report["before"]["baseline_ordinal"] == 4
+    assert report["before"]["onset_ms"] == 0
+
+
+def test_historical_approval_does_not_see_future_reference(history):
+    first = screen(history, "release", [], 0, "main", subjects=[dict(key="results", kind="screen")])
+    approval = submit(history, "release", branch="main", review=dict(
+        observation=first["observations"][0], action="approve", reviewer="qa", reason="First", expected=[]))
+    second = screen(history, "updated", ["release"], 255, "main")
+    submit(history, "updated", branch="main", review=dict(
+        observation=second["observations"][0], action="supersede", reviewer="qa", reason="Next",
+        expected=[approval["review"]["id"]]))
+    result = compare_revisions(history, "results", "release", mode="approved", branch="main")
+    assert result["status"] == "unchanged" and result["base"]["exact"]["id"] == first["observations"][0]

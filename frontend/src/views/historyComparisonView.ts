@@ -296,9 +296,9 @@ export async function comparisonPanel(root: HTMLElement, scope: URLSearchParams,
   const modeValue = scope.get("compare");
   const target = scope.get("against");
   if (!modeValue || (modeValue !== "previous" && !target)) return;
-  const pixelView = scope.get("pixelView") || "pair";
-  const crop = pixelView === "crop";
-  const query = new URLSearchParams({project:project.id, head, subject:subject.id, mode:modeValue, crop:String(crop)});
+  let pixelView = scope.get("pixelView");
+  const query = new URLSearchParams({project:project.id, head, subject:subject.id, mode:modeValue});
+  if (pixelView === "pair" || pixelView === "crop") query.set("crop", String(pixelView === "crop"));
   if (target) query.set(modeValue === "approved" ? "branch" : "base", target);
   if (scope.has("variant")) query.set("variant", scope.get("variant")!);
   if (observation?.revision === head && subject.history.some(o => o.id === observation.id) &&
@@ -340,18 +340,21 @@ export async function comparisonPanel(root: HTMLElement, scope: URLSearchParams,
     if (!before || !after) return;
     const pair = element("div", "", "history-native-pair");
     const pixels = result.pixels;
+    const crop = pixels?.status === "compared" && !!after.region &&
+      JSON.stringify(pixels.region) === JSON.stringify(after.region) && pixelView !== "pair";
+    pixelView ||= crop ? "crop" : "pair";
     const motion = before.end_ms !== undefined && after.end_ms !== undefined;
-    if (pixels) panel.append(select("Pixel view", [["pair","Side by side"],["overlay","Overlay"],["swipe","Swipe"],["diff","Diff"],["crop","Marked region"]],
+    if (pixels) panel.append(select("Pixel view", [["pair","Full frame"],["overlay","Overlay"],["swipe","Swipe"],["diff","Diff"],["crop","Marked region"]],
       pixelView, value => { location.hash = url(scope, {pixelView:value}); }));
     const blended = pixels?.visuals && (pixelView === "overlay" || pixelView === "swipe");
     if (blended) {
       pair.className = "compare-stage";
       const stage = element("div", "", "swipe-images");
-      const target = image(project.id, after);
+      const target = image(project.id, after, undefined, crop);
       const slider = element("input");
       slider.type = "range";
       slider.value = "50";
-      stage.append(image(project.id, before), target);
+      stage.append(image(project.id, before, undefined, crop), target);
       if (pixelView === "swipe") {
         target.className = "swipe-after";
         slider.className = "swipe-handle";

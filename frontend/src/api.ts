@@ -220,26 +220,41 @@ export interface OperationRecord {
   error?: string;
 }
 
-let csrfToken: string | null = null;
 let sessionPromise: Promise<SessionInfo> | null = null;
 
-export async function getSession(): Promise<SessionInfo> {
+export function getSession(): Promise<SessionInfo> {
   if (sessionPromise) return sessionPromise;
-
-  sessionPromise = fetch("/api/v1/session")
-    .then((res) => {
+  const pending = fetch("/api/v1/session", { cache: "no-store" })
+    .then(async (res) => {
       if (!res.ok) throw new Error(`Failed to bootstrap session: ${res.statusText}`);
-      return res.json();
+      const data = await res.json();
+      return { token: data.csrf_token, project: data.project };
     })
-    .then((data) => {
-      csrfToken = data.csrf_token;
-      return {
-        token: data.csrf_token,
-        project: data.project,
-      };
+    .catch((error) => {
+      if (sessionPromise === pending) sessionPromise = null;
+      throw error;
     });
+  return sessionPromise = pending;
+}
 
-  return sessionPromise;
+export function refreshSession(previous?: Promise<SessionInfo>) {
+  if (!previous || sessionPromise === previous) sessionPromise = null;
+  return getSession();
+}
+
+export async function fetchWithSession(endpoint: string, options: RequestInit) {
+  const headers = new Headers(options.headers);
+  if (typeof options.body === "string" && !headers.has("Content-Type")) {
+    headers.set("Content-Type", "application/json");
+  }
+  const session = getSession();
+  headers.set("X-CSRF-Token", (await session).token);
+  const response = await fetch(endpoint, { ...options, headers });
+  if (response.status !== 403) return response;
+  const error = await response.clone().json().catch(() => null);
+  if (error?.code !== "invalid_csrf") return response;
+  headers.set("X-CSRF-Token", (await refreshSession(session)).token);
+  return fetch(endpoint, { ...options, headers });
 }
 
 export class ApiError extends Error {
@@ -250,21 +265,9 @@ export class ApiError extends Error {
 
 async function request<T>(endpoint: string, options: RequestInit = {}): Promise<T> {
   const method = (options.method || "GET").toUpperCase();
-  const headers = new Headers(options.headers || {});
-
-  if (["POST", "PUT", "DELETE", "PATCH"].includes(method)) {
-    if (!csrfToken) {
-      await getSession();
-    }
-    if (csrfToken) {
-      headers.set("X-CSRF-Token", csrfToken);
-    }
-    if (!headers.has("Content-Type") && options.body && typeof options.body === "string") {
-      headers.set("Content-Type", "application/json");
-    }
-  }
-
-  const res = await fetch(endpoint, { ...options, headers });
+  const res = await (["POST", "PUT", "DELETE", "PATCH"].includes(method)
+    ? fetchWithSession(endpoint, options)
+    : fetch(endpoint, options));
   if (!res.ok) {
     let errDetail = `${res.status} ${res.statusText}`;
     try {
@@ -384,8 +387,8 @@ export const api = {
     });
   },
 
-  async getJob(jobId: string) {
-    return request<{ ok: boolean; job: Record<string, any> }>(`/api/v1/jobs/${encodeURIComponent(jobId)}`);
+  async getJob(jobId: string, signal?: AbortSignal) {
+    return request<{ ok: boolean; job: Record<string, any> }>(`/api/v1/jobs/${encodeURIComponent(jobId)}`, { signal });
   },
 
   async listOperations(params: { capture_id?: string; limit?: number; offset?: number } = {}) {
@@ -425,7 +428,7 @@ export const api = {
     if (params.object_name) qs.set("object_name", params.object_name);
     if (params.scope) qs.set("scope", params.scope);
     return request<{ ok: boolean; data: Record<string, any>; operation: OperationRecord }>(
-      `/api/v1/inspect?${qs.toString()}`
+      `/api/v1/inspect?${qs.toString()}`, { method: "POST" }
     );
   },
 };
@@ -494,6 +497,7 @@ export async function getVisualStatus(params: {
 
 export async function approveStatus(payload: {
   subjects?: string[];
+  variant?: string;
   all?: boolean;
   head?: string | null;
   branch?: string | null;

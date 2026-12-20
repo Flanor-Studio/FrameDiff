@@ -8,6 +8,7 @@ from pathlib import Path
 import subprocess
 from typing import Any, Dict, List, Optional
 
+from framediff.process import run_managed
 from framediff.contracts import AdapterRequest, AdapterResponse, ProjectConfig
 
 logger = logging.getLogger(__name__)
@@ -61,15 +62,7 @@ class AdapterClient:
         payload = request.model_dump_json()
 
         try:
-            res = subprocess.run(
-                cmd,
-                input=payload,
-                capture_output=True,
-                text=True,
-                cwd=str(self.project_dir),
-                check=False,
-                timeout=timeout,
-            )
+            res = run_managed(cmd, input=payload, cwd=str(self.project_dir), timeout=timeout)
         except subprocess.TimeoutExpired:
             return AdapterResponse(
                 ok=False,

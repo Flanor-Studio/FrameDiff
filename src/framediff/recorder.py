@@ -4,6 +4,7 @@ import json
 import os
 from pathlib import Path
 import subprocess
+import shutil
 import tempfile
 
 from .capture_session import CaptureProvider, Target
@@ -12,14 +13,15 @@ from .history import VisualHistory
 from .history_media import passthrough_flags
 from .history_models import Mark, Submission
 from .media import build_frame_index, decode_frames, probe_media
+from .process import run_managed
 from .publication import publish_ingest
 from .x11_provider import X11Provider
 
 
 def helper(*args):
     python = os.environ.get("GOBS_DESKTOP_PYTHON", "/usr/bin/python3")
-    result = subprocess.run([python, str(Path(__file__).with_name("wayland_helper.py")), *args],
-                            stdout=subprocess.PIPE, text=True, check=False, timeout=None if args else 10)
+    result = run_managed([python, str(Path(__file__).with_name("wayland_helper.py")), *args],
+                         stderr=None, timeout=None if args else 10)
     if not result.stdout.strip():
         raise ValueError(f"Wayland helper exited without a response (status {result.returncode})")
     data = json.loads(result.stdout)
@@ -91,10 +93,15 @@ def prepare_video(stream, video, source_times):
         raise ValueError("Capture source timestamps must increase between frames")
     size = probe_media(stream)
     # A 4:4:4 H.264 frame can represent odd window dimensions without padding.
+    if not size["width"] or not size["height"]:
+        raise ValueError("Capture stream has no measurable video dimensions")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on system PATH")
     pixel_format = "yuv444p" if size["width"] % 2 or size["height"] % 2 else "yuv420p"
-    subprocess.run(["ffmpeg", "-nostdin", "-loglevel", "error", "-i", str(stream), "-c:v", "libx264",
-                    "-pix_fmt", pixel_format, *passthrough_flags(), "-enc_time_base", "1:1000", str(video)],
-                   check=True)
+    subprocess.run([ffmpeg, "-nostdin", "-loglevel", "error", "-i", str(Path(stream).resolve()), "-c:v", "libx264",
+                    "-pix_fmt", pixel_format, *passthrough_flags(), "-enc_time_base", "1:1000", str(Path(video).resolve())],
+                   check=True, timeout=300, capture_output=True, text=True)
     index = build_frame_index(video)
     if index.frame_count != len(source_times):
         raise ValueError("Encoded frames differ from measured source frames")
@@ -193,7 +200,11 @@ def record(args, config, store, catalog):
                 marks.append(Mark(subject=m["subject"], file=str(still), method=f"{provider.name}_still", run=capture,
                                   setup=f"Frame {ordinal} of {capture}"))
             else:
-                end = index.relative_ms_for_ordinal(m["end"]) if "end" in m else None
+                end = None
+                if "end" in m:
+                    next_frame = m["end"] + 1
+                    end = (index.relative_ms_for_ordinal(next_frame) if next_frame < index.frame_count
+                           else probe_media(video)["duration_ms"])
                 marks.append(Mark(subject=m["subject"], capture=capture, at_ms=at, end_ms=end,
                                   method=f"{provider.name}_mark"))
         events_path = stage / "events.jsonl"

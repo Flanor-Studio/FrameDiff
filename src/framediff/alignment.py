@@ -33,7 +33,7 @@ def resolve_selection(
     if event_name is not None:
         matches = [record for record in events if record.event == event_name]
         details.update(event=event_name, occurrence=occurrence)
-        if occurrence < 0 or occurrence >= len(matches):
+        if type(occurrence) is not int or not 0 <= occurrence < len(matches):
             raise SelectionError(
                 "event_occurrence_missing",
                 f"Event {event_name!r} occurrence {occurrence} is unavailable in {capture_id!r}",
@@ -54,12 +54,12 @@ def resolve_selection(
 
     if sim_tick is not None:
         details["sim_tick"] = sim_tick
-        sample = next((row for row in manifest.frames if row.get("sim_tick") == sim_tick), None)
+        sample = next((row for row in manifest.frames if type(row.get("sim_tick")) is int and row["sim_tick"] == sim_tick), None)
         if sample is None:
             raise SelectionError("sim_tick_missing", f"Simulation tick {sim_tick} is unavailable in {capture_id!r}", **details)
     else:
         assert event is not None
-        sample = _event_sample(manifest.frames, event)
+        sample = _event_sample(manifest.frames, event, frame_count=index.frame_count)
         if sample is None:
             raise SelectionError(
                 "event_clock_unmapped",
@@ -101,14 +101,17 @@ def _number(value: Any) -> bool:
     return isinstance(value, (int, float)) and not isinstance(value, bool) and math.isfinite(value)
 
 
-def _event_sample(samples: list[dict[str, Any]], event: GameplayEvent) -> dict[str, Any] | None:
+def _event_sample(samples: list[dict[str, Any]], event: GameplayEvent, *, frame_count=None) -> dict[str, Any] | None:
     for field, requested in (("sim_tick", event.sim_tick), ("sim_time_ms", event.sim_time_ms)):
         if requested is None:
             continue
         candidates = [
             row for row in samples
             if _number(row.get(field)) and row[field] >= requested
-            and (_number(row.get("encoded_pts_ms")) or isinstance(row.get("frame_index"), int))
+            and (_number(row.get("encoded_pts_ms")) or (
+                type(row.get("frame_index")) is int and row["frame_index"] >= 0
+                and (frame_count is None or row["frame_index"] < frame_count)
+            ))
         ]
         if candidates:
             return min(candidates, key=lambda row: row[field])

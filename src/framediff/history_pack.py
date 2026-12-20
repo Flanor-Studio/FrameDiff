@@ -3,6 +3,7 @@
 import json
 import re
 import sqlite3
+import shutil
 from zipfile import ZipFile
 
 from .history import validate_record
@@ -75,7 +76,7 @@ def export_pack(history, output, release=None, base=None):
 
 def import_pack(history, source):
     with staged_archive(source, PACK, history.store.staging_dir) as (manifest, stage):
-        with publication_lease(history.media.root), history.catalog.capture_index_rebuild() as conn:
+        with publication_lease(history.media.root, exclusive=True), history.catalog.capture_index_rebuild() as conn:
             history._recover(conn)
             try:
                 return _import(history, conn, manifest, stage)
@@ -128,6 +129,8 @@ def _import(history, conn, manifest, stage):
                 expected.add(member)
         if not (directory / "manifest.json").is_file():
             raise ValueError(f"Missing capture {cap}")
+        if (directory / "video.mp4").exists():
+            raise ValueError("Unexpected video.mp4 in pack capture")
         (directory / "video.mp4").hardlink_to(sources[sha])
         capture, events, artifact = _load_capture_index(staged_store, directory)
         if capture.project_id != manifest["project"]:
@@ -163,18 +166,36 @@ def _import(history, conn, manifest, stage):
         envelopes.append(temp)
     for capture, events, artifact in capture_rows:
         history.catalog.register_capture_index(capture, events, [artifact], connection=conn)
-    for sha, path in new_blobs.items():
-        try:
-            publish_file(path, history.media.path(sha), immutable=True)
-        except FileExistsError:
-            history.media.verified_path(sha)
-    for dest, directory in new_captures.items():
-        history.store.make_capture_immutable(directory)
-        directory.rename(dest)
-        sync_dir(dest.parent)
-    for path in envelopes:
-        publish_file(path, history.records / path.name, immutable=True)
-    if any(conn.execute("SELECT 1 FROM vh_unavailable WHERE blob=?", (sha,)).fetchone() for sha in blobs):
-        history._rebuild(conn)
+    published_files, published_captures = [], []
+    try:
+        for sha, path in new_blobs.items():
+            dest = history.media.path(sha)
+            if dest.exists():
+                history.media.verified_path(sha)
+                continue
+            published_files.append(dest)
+            publish_file(path, dest, immutable=True)
+        for dest, directory in new_captures.items():
+            history.store.make_capture_immutable(directory)
+            directory.rename(dest)
+            published_captures.append(dest)
+            sync_dir(dest.parent)
+        for path in envelopes:
+            dest = history.records / path.name
+            if dest.exists():
+                raise ValueError("Conflicting record envelope")
+            published_files.append(dest)
+            publish_file(path, dest, immutable=True)
+        if any(conn.execute("SELECT 1 FROM vh_unavailable WHERE blob=?", (sha,)).fetchone() for sha in blobs):
+            history._rebuild(conn)
+        conn.commit()
+    except BaseException:
+        for path in reversed(published_files):
+            path.unlink(missing_ok=True)
+        for directory in reversed(published_captures):
+            shutil.rmtree(directory)
+        for parent in {path.parent for path in [*published_files, *published_captures]}:
+            sync_dir(parent)
+        raise
     return dict(project=manifest["project_id"], project_key=manifest["project"], records=len(records),
                 imported_records=len(envelopes), imported_objects=len(new_blobs), imported_captures=len(new_captures))

@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import subprocess
+import sys
 import pytest
 
 
@@ -206,7 +207,7 @@ if __name__ == '__main__':
     observer_cfg = {
         "schema_version": 1,
         "project_id": "my-game",
-        "adapter_command": ["python3", "devtools/mock_adapter.py"],
+        "adapter_command": [sys.executable, "devtools/mock_adapter.py"],
         "artifact_dir": ".game-observer",
         "asset_roots": ["Assets"],
         "scenario_dir": "devtools/scenarios"

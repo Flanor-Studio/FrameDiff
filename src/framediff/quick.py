@@ -3,8 +3,11 @@ from base64 import b64encode
 from collections import Counter
 from html import escape
 import json
+import os
+from tempfile import NamedTemporaryFile
 
 from .history_annotations import annotations
+from .history_media import sync_dir
 from .history_pixels import compare_pixels, compare_with_pixels, pixel_policy
 
 
@@ -95,40 +98,60 @@ def verify(reader, against=None, head=None, variant=None, fail_on=("changed", "n
 
 
 def report(reader, path, head, base, revisions, counts, issues):
-    with path.open("x", encoding="utf-8") as out:
-        out.write('<!doctype html><meta charset="utf-8"><title>FrameDiff review</title>'
-                  '<style>body{font:16px system-ui;margin:4%;background:#152030;color:white}'
-                  'img,video{max-width:100%}figure{display:inline-block;width:44%;margin:2%;vertical-align:top}'
-                  'pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>FrameDiff review</h1>')
-        for rev in (base, head):
-            out.write(f'<pre>{escape(rev)} {escape(json.dumps(revisions[rev]["build"]))}</pre>')
-        out.write(f'<p>{escape(json.dumps(counts))}</p>')
-        for row in issues:
-            out.write(f'<h2>{escape(row["key"])} · {escape(row["status"])}</h2>')
-            if row.get("pixels"):
-                out.write(f'<pre>{escape(json.dumps(row["pixels"]))}</pre>')
-            if row.get("reason"):
-                out.write(f'<p>{escape(row["reason"])}</p>')
-            for side in ("base", "head"):
-                obs = (row.get(side) or {}).get("exact")
-                out.write(f'<figure><strong>{side}</strong>')
-                if obs:
-                    form = "clip" if obs["end_ms"] is not None else "preview"
-                    evidence = reader.evidence(row["subject"], rev=obs["revision"], observation=obs["id"],
-                                               variant=obs["variant"], format=form)
-                    out.write('<pre>' + escape(json.dumps({k: obs[k] for k in (
-                        "id", "event", "start_ms", "end_ms", "variant")})) + '</pre>')
-                    for note in annotations(reader._history, obs["id"]):
-                        out.write(f'<p>{escape(note["author"])} · {escape(note["action"])} · {escape(note["text"])}</p>')
-                    for media in evidence["artifacts"]:
-                        if media.get("continuation"):
-                            out.write("<p>Clip preview limited to the first four seconds.</p>")
-                        data = b64encode(reader.artifact_bytes(media["id"])).decode()
-                        src = f'data:{media["mime"]};base64,{data}'
-                        out.write(f'<video controls preload="none" src="{src}"></video>' if form == "clip"
-                                  else f'<img alt="{side} preview" src="{src}">')
-                    if not evidence["artifacts"]:
-                        out.write("Media unavailable")
-                else:
-                    out.write(" · No exact observation")
-                out.write("</figure>")
+    if path.exists() or path.is_symlink():
+        raise FileExistsError(f"Report already exists: {path}")
+    staged = None
+    remaining = 32 * 1024 * 1024
+    try:
+        with NamedTemporaryFile(mode="w", encoding="utf-8", dir=path.parent, suffix=".tmp", delete=False) as out:
+            staged = out.name
+            out.write('<!doctype html><meta charset="utf-8"><title>FrameDiff review</title>'
+                      '<style>body{font:16px system-ui;margin:4%;background:#152030;color:white}'
+                      'img,video{max-width:100%}figure{display:inline-block;width:44%;margin:2%;vertical-align:top}'
+                      'pre{white-space:pre-wrap;overflow-wrap:anywhere}</style><h1>FrameDiff review</h1>')
+            for rev in (base, head):
+                out.write(f'<pre>{escape(rev)} {escape(json.dumps(revisions[rev].get("build")))}</pre>')
+            out.write(f'<p>{escape(json.dumps(counts))}</p>')
+            for row in issues:
+                out.write(f'<h2>{escape(row["key"])} · {escape(row["status"])}</h2>')
+                if row.get("pixels"):
+                    out.write(f'<pre>{escape(json.dumps(row["pixels"]))}</pre>')
+                if row.get("reason"):
+                    out.write(f'<p>{escape(row["reason"])}</p>')
+                for side in ("base", "head"):
+                    obs = (row.get(side) or {}).get("exact")
+                    out.write(f'<figure><strong>{side}</strong>')
+                    if obs:
+                        form = "clip" if obs["end_ms"] is not None else "preview"
+                        out.write('<pre>' + escape(json.dumps({k: obs[k] for k in (
+                            "id", "event", "start_ms", "end_ms", "variant")})) + '</pre>')
+                        for note in annotations(reader._history, obs["id"]):
+                            out.write(f'<p>{escape(note["author"])} · {escape(note["action"])} · {escape(note["text"])}</p>')
+                        if remaining <= 0:
+                            out.write("<p>Media omitted after the report preview limit.</p></figure>")
+                            continue
+                        evidence = reader.evidence(row["subject"], rev=obs["revision"], observation=obs["id"],
+                                                   variant=obs["variant"], format=form)
+                        for media in evidence["artifacts"]:
+                            if media["bytes"] > remaining:
+                                out.write("<p>Preview exceeds the remaining report media budget.</p>")
+                                continue
+                            remaining -= media["bytes"]
+                            if media.get("continuation"):
+                                out.write("<p>Clip preview limited to the first four seconds.</p>")
+                            data = b64encode(reader.artifact_bytes(media["id"])).decode()
+                            src = f'data:{escape(media["mime"], quote=True)};base64,{data}'
+                            out.write(f'<video controls preload="none" src="{src}"></video>' if form == "clip"
+                                      else f'<img alt="{side} preview" src="{src}">')
+                        if not evidence["artifacts"]:
+                            out.write("Media unavailable")
+                    else:
+                        out.write(" · No exact observation")
+                    out.write("</figure>")
+            out.flush()
+            os.fsync(out.fileno())
+        os.link(staged, path)
+        sync_dir(path.parent)
+    finally:
+        if staged is not None:
+            os.unlink(staged)

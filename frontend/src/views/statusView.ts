@@ -130,7 +130,7 @@ function renderEmptyState(capture?: CaptureSummaryConfig | null): HTMLElement {
   return box;
 }
 
-export async function renderStatusView(root: HTMLElement, params: URLSearchParams) {
+export async function renderStatusView(root: HTMLElement, params: URLSearchParams, signal: AbortSignal) {
   const container = element("div", "", "status-view");
   root.append(container);
 
@@ -146,6 +146,7 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
   let bannerMsg: { text: string; kind: "info" | "danger" } | null = null;
 
   const session = await getSession().catch(() => null);
+  if (signal.aborted) return;
   const captureCfg = session?.project?.capture ?? null;
 
   const navigate = (changes: Record<string, string | null>) => {
@@ -277,20 +278,19 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
         draw(projects, status);
         try {
           const started = await triggerSnapshot({ web: captureCfg?.mode === "web" });
-          // Poll job completion
-          let finished = false;
-          while (!finished && container.isConnected) {
+          const timeout = AbortSignal.timeout(5 * 60 * 1000);
+          const polling = AbortSignal.any([signal, timeout]);
+          while (!polling.aborted) {
             await new Promise((r) => window.setTimeout(r, 400));
-            const jobRes = await api.getJob(started.job_id);
-            const st = jobRes.job?.status;
-            if (st === "succeeded") {
-              finished = true;
+            if (polling.aborted || !container.isConnected) break;
+            const { job } = await api.getJob(started.job_id, polling);
+            if (job.status === "succeeded") {
               bannerMsg = null;
-            } else if (st === "failed") {
-              finished = true;
-              bannerMsg = { text: jobRes.job?.error || "Capture failed", kind: "danger" };
+              return;
             }
+            if (job.status === "failed") throw new Error(job.error || "Capture failed");
           }
+          if (timeout.aborted) throw new Error("Timed out waiting for capture.");
         } catch (err) {
           bannerMsg = { text: err instanceof Error ? err.message : String(err), kind: "danger" };
         } finally {
@@ -315,6 +315,7 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
           try {
             await approveStatus({
               all: true,
+              variant: currentVariant || undefined,
               head: status.revision,
               branch: status.branch,
               project: activeProj?.id ?? status.project,
@@ -483,6 +484,7 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
             try {
               await approveStatus({
                 subjects: [item.subject],
+                variant: item.variant_key || currentVariant || undefined,
                 head: status.revision,
                 branch: status.branch,
                 project: activeProj?.id ?? status.project,
@@ -511,13 +513,8 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
     }
   }
 
-  const unsubscribe = onLiveSync(() => {
-    if (!container.isConnected) {
-      unsubscribe();
-      return;
-    }
-    void loadAndRender();
-  });
+  const unsubscribe = onLiveSync(() => void loadAndRender());
+  signal.addEventListener("abort", unsubscribe, { once: true });
 
   await loadAndRender();
 }

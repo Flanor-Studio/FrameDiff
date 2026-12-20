@@ -4,6 +4,7 @@ from collections import Counter
 import json
 from pathlib import Path
 import subprocess
+import sqlite3
 
 from .history import lookup, record_heads
 from .history_authoring import load_events, map_events
@@ -11,6 +12,7 @@ from .history_compare import compare_revisions, review_scope
 from .history_media import digest, variant_key
 from .history_guard import publication_lease
 from .history_models import Mark, Submission
+from .history_pixels import compare_pixels, pixel_policy
 from .history_query import permalink
 from .history_review import BranchView, observation_review
 from .media import build_frame_index, select_frame
@@ -87,7 +89,7 @@ def summarize(history, receipt, context, policy, inbox, *, full=False):
                 LEFT JOIN vh_assignments a ON a.project=o.project AND a.rev=? AND a.observation=o.id
                 WHERE o.project=? AND o.id=?""", (revision, history.project, observation_id)).fetchone()
             if not row:
-                return dict(status="recording_failure", reason="A published CI original is unavailable", exit_code=2,
+                return dict(schema_version=1, status="recording_failure", reason="A published CI original is unavailable", exit_code=2,
                             record=receipt["record"], project=receipt["project"], revision=revision, branch=branch)
             obs, sid = json.loads(row[0]), row[1]
             variant = obs["variant"]
@@ -96,6 +98,7 @@ def summarize(history, receipt, context, policy, inbox, *, full=False):
             ref = reference["reference"]
             review = observation_review(view, sid, obs, reference)["status"]
             baseline_id = ref["observation"] if ref else None
+            prior = None
             if review == "approved":
                 state = "approved_change"
             elif review in ("conflict", "request_changes"):
@@ -107,15 +110,21 @@ def summarize(history, receipt, context, policy, inbox, *, full=False):
                 if not prior or review_scope(prior) != review_scope(obs):
                     state = "needs_reference"
                 else:
-                    state = "unchanged" if prior["visual_digest"] == obs["visual_digest"] else "visual_change"
+                    state = "unchanged" if history.media.same_visual(prior, obs) else "visual_change"
             elif known_parent:
                 comparison = compare_revisions(history, sid, revision, base=parent, variant=variant,
                                                head_observation=observation_id, _conn=conn)
                 state = {"changed": "visual_change", "unchanged": "unchanged"}.get(comparison["status"], "needs_reference")
                 base = comparison.get("base", {}).get("exact")
                 baseline_id = base["id"] if base else None
+                prior = base
             else:
                 state = "needs_reference"
+            if (state == "visual_change" and prior and obs.get("end_ms") is None
+                    and prior.get("end_ms") is None and pixel_policy(conn, history.project, revision, sid, obs["variant_key"])):
+                pixels = compare_pixels(history, conn, revision, sid, prior, obs, diagnostics=False)
+                if pixels.get("within_tolerance"):
+                    state = "unchanged"
             if state != "approved_change" and not (state == "unchanged" and ref and review == "pending"):
                 pending += 1
             item = dict(subject=subjects[sid]["key"], observation=observation_id, status=state,
@@ -135,27 +144,24 @@ def summarize(history, receipt, context, policy, inbox, *, full=False):
     return dict(schema_version=1, project=receipt["project"], revision=revision, branch=branch, record=receipt["record"],
                 counts={**Counter(o["status"] for o in outcomes), "unmapped_evidence": len(inbox)},
                 observations=outcomes if full else outcomes[:30], observations_total=len(outcomes), missing_coverage=missing,
-                **(dict(evaluated_heads=evaluated_heads, policy=policy.model_dump()) if full else {}),
+                policy=policy.model_dump(), **(dict(evaluated_heads=evaluated_heads) if full else {}),
                 pending_review=pending, exit_code=int(blocked), status="policy_failed" if blocked else "published")
 
 
 def ci(history, session, declaration, base, checkout=None, *, full=False):
-    with publication_lease(history.media.root):
-        return _ci(history, session, declaration, base, checkout, full=full)
-
-
-def _ci(history, session, declaration, base, checkout=None, *, full=False):
     if session.recording_error or not session.clips:
-        return dict(status="recording_failure", reason=session.recording_error or "No recordings supplied", exit_code=2)
-    context, ancestors = build_context(history, session, checkout)
+        return dict(schema_version=1, status="recording_failure", reason=session.recording_error or "No recordings supplied", exit_code=2)
     try:
-        marks, inbox = import_clips(history, session, declaration, base)
-    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
-        return dict(status="recording_failure", reason=str(exc), exit_code=2)
-    key = session.submission or "ci-" + digest([context, session.model_dump(), declaration.model_dump(exclude={"policy"})])
-    sub = Submission(**context, submission=key, subjects=declaration.changes(), observations=marks, inbox=inbox)
-    receipt = history.apply(sub, history.media.blobs, git_ancestors=ancestors)
-    return summarize(history, receipt, context, declaration.policy, inbox, full=full)
+        context, ancestors = build_context(history, session, checkout)
+        with publication_lease(history.media.root):
+            marks, inbox = import_clips(history, session, declaration, base)
+            key = session.submission or "ci-" + digest([context, session.model_dump(), declaration.model_dump(exclude={"policy"}),
+                                                       [m.model_dump() for m in marks], inbox])
+            sub = Submission(**context, submission=key, subjects=declaration.changes(), observations=marks, inbox=inbox)
+            receipt = history.apply(sub, history.media.blobs, git_ancestors=ancestors)
+        return summarize(history, receipt, context, declaration.policy, inbox, full=full)
+    except (OSError, ValueError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+        return dict(schema_version=1, status="recording_failure", reason=str(exc), exit_code=2)
 
 
 def submission(history, conn, record_id):

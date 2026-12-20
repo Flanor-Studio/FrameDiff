@@ -24,6 +24,7 @@ from framediff.contracts import (
     CaptureManifest,
     GameplayEvent,
 )
+from framediff.history_guard import publication_lease
 from framediff.media import compute_file_hash, probe_media
 from framediff.store import ArtifactStore
 
@@ -183,10 +184,13 @@ def _publish(
         events = validate_events_file(events_path) if events_path.is_file() else []
         if runtime_path.is_file():
             validate_runtime_file(runtime_path)
-        try:
-            hashes = store._finalize_capture(stage, destination, manifest)
-        except FileExistsError as exc:
-            raise PublicationError(str(exc)) from exc
+        with publication_lease(store.base_dir / "history"):
+            try:
+                hashes = store._finalize_capture(stage, destination, manifest)
+            except FileExistsError as exc:
+                raise PublicationError(str(exc)) from exc
+            artifact = _video_artifact(destination, probe, hashes["video.mp4"])
+            catalog.register_capture_index(manifest, events, [artifact])
     except BaseException as exc:
         if stage.is_dir():
             try:
@@ -198,8 +202,6 @@ def _publish(
                 logger.warning("Failed to mark stage incomplete at %s", stage)
         raise
 
-    artifact = _video_artifact(destination, probe, hashes["video.mp4"])
-    catalog.register_capture_index(manifest, events, [artifact])
     return destination, artifact, response
 
 

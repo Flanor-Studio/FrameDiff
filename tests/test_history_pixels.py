@@ -42,11 +42,13 @@ def test_native_pixel_policies_repeats_and_incompatible_viewports(tmp_path):
     def pixels(head="two", crop=False):
         return compare_with_pixels(history, "game", head, base="one", crop=crop)["pixels"]
 
+    cropped = compare_with_pixels(history, "game", "two", base="one")["pixels"]
+    assert cropped["dimensions"] == [5, 6] and cropped["changed_ratio"] == pytest.approx(1 / 30)
     result = pixels()
     assert result["dimensions"] == [16, 12]
     assert result["changed_pixels"] == 1 and result["nominate_for_review"]
     assert result["variation"]["baseline"] == dict(repeats=1, min_changed_ratio=1 / 192, max_changed_ratio=1 / 192)
-    assert len(list(history.media.cache.glob("pixels-*.png"))) == 2
+    assert len(list(history.media.cache.glob("pixels-*.png"))) == 4
     assert pixels("wide")["status"] == "incompatible_viewports"
 
     apply(revision="two", policies=[dict(subject="game", reason="Known particle area", masks=[[5, 6, 1, 1]],
@@ -93,7 +95,7 @@ def test_rotated_video_reports_the_dimensions_used_to_decode_its_frames(tmp_path
     store = ArtifactStore(tmp_path)
     history = VisualHistory(store, Catalog(store.base_dir / "catalog.db"), "demo")
     first = history.apply(Submission(revision="base", subjects=[dict(key="game", kind="screen")],
-                          observations=[dict(subject="game", file=str(original.resolve()), at_ms=0)]), tmp_path)
+                          observations=[dict(subject="game", file=str(original.resolve()), at_ms=0)]), original.parent)
     second = history.apply(Submission(revision="head", parents=["base"],
                            observations=[dict(subject="game", file="rotated.mp4", at_ms=0)]), tmp_path)
     assert history.observation(first["observations"][0])["variant"]["viewport"] == [96, 64]
@@ -117,7 +119,7 @@ def test_http_visual_review_and_derived_artifact(tmp_path):
     second = history.apply(Submission.model_validate(dict(revision="two", parents=["one"], branch="feature",
         observations=[dict(subject="game", file="head.png")])), project)
 
-    with TestClient(create_app(project)) as client:
+    with TestClient(create_app(project), base_url="http://localhost") as client:
         prefix = "/api/v1/history"
         token = client.get("/api/v1/session").json()["csrf_token"]
         headers = {"X-CSRF-Token": token}

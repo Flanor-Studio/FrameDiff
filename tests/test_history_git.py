@@ -168,3 +168,26 @@ def test_reviews_keep_branch_identity_across_shared_unobserved_git_commit(projec
     command("history", "audit")
     assert reference("feature", f) == reference("feature", b) == feature_ref
     assert reference("main", c) == main_ref
+
+
+def test_worktree_digest_skips_embedded_repos_and_symlinked_store(tmp_path):
+    repo = tmp_path / "repo"
+    init(repo)
+    head = commit(repo, "initial")
+    init(repo / "embedded")
+    commit(repo / "embedded", "nested")
+    alias = tmp_path / "alias"
+    alias.symlink_to(repo, target_is_directory=True)
+    store = repo / ".framediff"
+    store.mkdir()
+    (store / "catalog.db").write_bytes(b"database")
+    build, _ = git_build(alias, store)
+    assert build["commit"] == head and build["dirty_digest"] is None
+
+
+def test_apply_checks_revision_and_accepts_null_build(project):
+    repo, _, apply = project
+    head = commit(repo, "initial")
+    assert apply(build=None)["revision"] == head
+    with pytest.raises(ValueError, match="Declared revision differs"):
+        apply(revision="unrelated")

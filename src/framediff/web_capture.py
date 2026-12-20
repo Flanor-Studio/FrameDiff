@@ -5,18 +5,19 @@ from __future__ import annotations
 import json
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 from .contracts import CaptureConfig, CaptureManifest, TimeSync, WebCaptureStep
 from .history_media import passthrough_flags
 from .media import probe_media
 from .publication import publish_ingest
 from .snapshot import publish_snapshot_items
-from .store import LEGACY_CONFIG_FILENAMES, PRIMARY_CONFIG_FILENAME, migrate_legacy_config
+from .store import LEGACY_CONFIG_FILENAMES, PRIMARY_CONFIG_FILENAME, _write_json_atomic, migrate_legacy_config
 
 PLAYWRIGHT_INSTALL_HINT = (
     "Playwright is required for web capture (`framediff snapshot --web`).\n"
@@ -39,14 +40,23 @@ def _safe_filename(key: str) -> str:
     return cleaned or "step"
 
 
+def _validate_http_url(url: str) -> str:
+    """Only let Chromium navigate to http(s); file://, javascript:, data: etc. would exfiltrate local data."""
+    parsed = urlparse(url)
+    if parsed.scheme.lower() not in ("http", "https") or not parsed.netloc:
+        raise ValueError(f"Only http:// and https:// URLs are allowed, got: {url!r}")
+    return url
+
+
 def _resolve_url(base_url: Optional[str], step_url: Optional[str]) -> Optional[str]:
     if not step_url:
-        return base_url
+        return _validate_http_url(base_url) if base_url else base_url
     if re.match(r"^https?://", step_url, flags=re.IGNORECASE):
-        return step_url
+        return _validate_http_url(step_url)
     if not base_url:
         raise ValueError(f"Step URL '{step_url}' requires `capture.base_url` in framediff.json (or --url).")
-    return urljoin(base_url.rstrip("/") + "/", step_url.lstrip("/"))
+    # urljoin returns step_url unchanged when it carries its own scheme (e.g. file:///etc/passwd)
+    return _validate_http_url(urljoin(base_url.rstrip("/") + "/", step_url.lstrip("/")))
 
 
 def _transcode_to_mp4(src: Path, dst: Path) -> Path:
@@ -55,14 +65,17 @@ def _transcode_to_mp4(src: Path, dst: Path) -> Path:
     width = info.get("width") or 0
     height = info.get("height") or 0
     pix_fmt = "yuv444p" if (width % 2 or height % 2) else "yuv420p"
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on system PATH")
     cmd = [
-        "ffmpeg",
+        ffmpeg,
         "-nostdin",
         "-loglevel",
         "error",
         "-y",
         "-i",
-        str(src),
+        str(src.resolve()),
         "-c:v",
         "libx264",
         "-pix_fmt",
@@ -70,9 +83,12 @@ def _transcode_to_mp4(src: Path, dst: Path) -> Path:
         *passthrough_flags(),
         "-enc_time_base",
         "1:1000",
-        str(dst),
+        str(dst.resolve()),
     ]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except subprocess.TimeoutExpired as exc:
+        raise TimeoutError("FFmpeg timed out transcoding the recorded clip") from exc
     if result.returncode != 0:
         raise RuntimeError(f"FFmpeg failed to transcode recorded clip: {result.stderr.strip()}")
     return dst
@@ -161,11 +177,7 @@ def _publish_web_replay(
         "journeys": [{"key": "web-capture", "link": f"#/replay?view={first_key}"}],
     }
     replay_path = Path(store.base_dir) / "replay.json"
-    with tempfile.NamedTemporaryFile("w", dir=str(store.base_dir), suffix=".tmp", delete=False, encoding="utf-8") as tmp:
-        json.dump(replay_doc, tmp, indent=2)
-        tmp.write("\n")
-        tmp_path = Path(tmp.name)
-    tmp_path.replace(replay_path)
+    _write_json_atomic(replay_path, replay_doc)
     return replay_path
 
 
@@ -177,6 +189,8 @@ def validate_web_capture_config(capture: Optional[CaptureConfig], *, base_url_ov
             "Run `framediff init --template web --url http://localhost:3000` to configure web capture."
         )
     effective_base = base_url_override or capture.base_url
+    if effective_base:
+        _validate_http_url(effective_base)
     if not capture.steps:
         raise ValueError("No `capture.steps` configured in framediff.json.")
     for step in capture.steps:
@@ -218,6 +232,7 @@ def capture_web(
     viewport = {"width": width, "height": height}
     prepared_items: List[Dict[str, Any]] = []
     route_steps: List[Dict[str, Any]] = []
+    recordings = []
 
     with tempfile.TemporaryDirectory(dir=store.staging_dir) as temp_dir:
         stage = Path(temp_dir)
@@ -288,26 +303,28 @@ def capture_web(
                             record_video_dir=str(video_dir),
                             record_video_size=viewport,
                         )
-                        clip_page = clip_context.new_page()
-                        started_at = time.monotonic()
+                        try:
+                            clip_page = clip_context.new_page()
+                            started_at = time.monotonic()
 
-                        if target_url:
-                            clip_page.goto(target_url, wait_until="load")
-                        if action_selector:
-                            rect = _locator_rect(clip_page, action_selector)
+                            if target_url:
+                                clip_page.goto(target_url, wait_until="load")
+                            if action_selector:
+                                rect = _locator_rect(clip_page, action_selector)
 
-                        pre_wait = min(250, max(50, step.wait_ms))
-                        clip_page.wait_for_timeout(pre_wait)
-                        action_ms = max(0, int(round((time.monotonic() - started_at) * 1000)))
+                            pre_wait = min(250, max(50, step.wait_ms))
+                            clip_page.wait_for_timeout(pre_wait)
+                            action_ms = max(0, int(round((time.monotonic() - started_at) * 1000)))
 
-                        if step.hover:
-                            clip_page.locator(step.hover).first.hover()
-                        if step.click:
-                            clip_page.locator(step.click).first.click()
-                        clip_page.wait_for_timeout(step.record_ms)
+                            if step.hover:
+                                clip_page.locator(step.hover).first.hover()
+                            if step.click:
+                                clip_page.locator(step.click).first.click()
+                            clip_page.wait_for_timeout(step.record_ms)
 
-                        video_handle = clip_page.video
-                        clip_context.close()
+                            video_handle = clip_page.video
+                        finally:
+                            clip_context.close()
 
                         raw_video_path = Path(video_handle.path()) if video_handle else None
                         if not raw_video_path or not raw_video_path.is_file():
@@ -346,7 +363,7 @@ def capture_web(
                                 "step_key": step.key,
                             },
                         )
-                        publish_ingest(store, catalog, mp4_path, manifest, events_path=events_path)
+                        recordings.append((mp4_path, manifest, events_path))
 
                         prepared_items.append(
                             {
@@ -385,6 +402,9 @@ def capture_web(
                 still_context.close()
             finally:
                 browser.close()
+
+        for recording, manifest, events_path in recordings:
+            publish_ingest(store, catalog, recording, manifest, events_path=events_path)
 
         result = publish_snapshot_items(
             resolved_root,

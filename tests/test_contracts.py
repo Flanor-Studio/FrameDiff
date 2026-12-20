@@ -86,3 +86,22 @@ def test_project_config_validation():
     assert cfg.project_id == "awesome-game"
     assert cfg.adapter_command == ["python3", "adapter.py"]
     assert cfg.artifact_dir == ".custom-observer"
+
+def test_timeline_contracts_accept_submillisecond_events_and_reject_invalid_values():
+    from framediff.contracts import Alignment, FrameIdentity, FrameSelection
+
+    event = GameplayEvent(timestamp_ms=0.25, sim_time_ms=12.125, event="input")
+    assert GameplayEvent.model_validate_json(event.model_dump_json()) == event
+    for value in (float("nan"), float("inf")):
+        with pytest.raises(ValidationError):
+            GameplayEvent(timestamp_ms=value, event="input")
+        with pytest.raises(ValidationError):
+            TimeSync(precision_ms=value)
+        with pytest.raises(ValidationError):
+            Alignment(basis="manual_timestamp", requested_ms=value)
+    frame = {"video_sha256": "id", "decoder_version": "decoder", "ordinal": 0, "pts": 0, "time_base": (1, 1000)}
+    for invalid in ({"time_base": (1, 0)}, {"ordinal": True}, {"ordinal": -1}):
+        with pytest.raises(ValidationError):
+            FrameIdentity(**(frame | invalid))
+    with pytest.raises(ValidationError):
+        FrameSelection(identity=FrameIdentity(**frame), requested_ms=0, actual_ms=float("inf"))

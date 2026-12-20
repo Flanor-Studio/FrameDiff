@@ -208,15 +208,17 @@ def validate_record(rec):
 
 
 class VisualHistory:
-    def __init__(self, store, catalog, project):
+    def __init__(self, store, catalog, project, *, recover=True):
         self.store, self.catalog, self.project = store, catalog, project
         self.media = OriginalMedia(store)
         self.records = self.media.root / "records"
         if self.records.is_symlink():
             raise ValueError("Record directory must be inside the artifact store")
         self.records.mkdir(exist_ok=True)
-        with self.catalog.capture_index_rebuild() as conn:
-            self._recover(conn)
+        if recover:
+            with self.catalog.capture_index_rebuild() as conn:
+                self._recover(conn)
+        with self.catalog._get_connection() as conn:
             row = conn.execute("SELECT project FROM vh_projects WHERE id=?", (project,)).fetchone()
             if row:
                 self.project = row[0]
@@ -357,6 +359,10 @@ class VisualHistory:
         return validate_record(rec)
 
     def _recover(self, conn):
+        if conn.execute("SELECT 1 FROM sqlite_master WHERE name='vh_pending_dag_rebuild'").fetchone():
+            # Replace the linear record edges guessed by the v5->v6 migration with the journal's real DAG.
+            conn.execute("DROP TABLE vh_pending_dag_rebuild")
+            return self._rebuild(conn)
         last = conn.execute("SELECT coalesce(max(sequence),0) FROM vh_records").fetchone()[0]
         if last and not (self.records / f"{last:016d}.json").is_file():
             raise ValueError("Portable history is missing its indexed head")
@@ -383,7 +389,8 @@ class VisualHistory:
             except (KeyError, TypeError, sqlite3.IntegrityError) as exc:
                 raise ValueError(f"Invalid history record {path.name}: {exc}") from exc
             last += 1
-        if any(path.name > f"{last:016d}.json" for path in self.records.glob("[0-9]*.json")):
+        if any(path.stem.isascii() and path.stem.isdecimal() and int(path.stem) > last
+               for path in self.records.glob("[0-9]*.json")):
             raise ValueError("Gap in the portable record sequence")
         return {"records": last, "missing_or_corrupt_objects": sorted(issues)}
 
@@ -449,6 +456,8 @@ class VisualHistory:
                 expected = video.content_hash
             else:
                 source = (base / mark.file).resolve()
+                if not source.is_relative_to(base.resolve()):
+                    raise ValueError("Marked media must be inside the submission directory")
             if source not in files:
                 files[source] = self.media.import_file(source, expected)
             elif expected and files[source]["sha256"] != expected:

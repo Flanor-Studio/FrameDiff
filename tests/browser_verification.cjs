@@ -7,6 +7,7 @@
 
 const { execFileSync, spawn } = require('node:child_process');
 const fs = require('node:fs');
+const { once } = require('node:events');
 const net = require('node:net');
 const os = require('node:os');
 const path = require('node:path');
@@ -218,9 +219,13 @@ function generateFixtures(targetDir) {
     schema_version: 1,
     project_id: 'test-fixture-project',
     artifact_dir: '.game-observer',
+    capture: { mode: 'folder', source_dir: 'status-visuals' },
     adapter_command: [process.execPath, 'replay-adapter.cjs'],
   };
   fs.writeFileSync(path.join(targetDir, 'observer.json'), JSON.stringify(observerJson, null, 2));
+  fs.mkdirSync(path.join(targetDir, 'status-visuals'));
+  fs.copyFileSync(path.join(__dirname, 'fixtures', 'visual-history', 'game.png'),
+    path.join(targetDir, 'status-visuals', 'status-home.png'));
 
   const capturesDir = path.join(targetDir, '.game-observer', 'captures');
   fs.mkdirSync(capturesDir, { recursive: true });
@@ -649,6 +654,27 @@ async function verifyVisualHistory(page, projectDir, framediff, screenshotsDir) 
   console.log('[Browser Verification] Motion alignment exposed a 200 ms input-to-effect shift.');
 }
 
+async function verifyOverview(page, projectDir, framediff) {
+  const cli = projectCli(projectDir, framediff);
+  cli('snapshot', '--rev', 'status-browser', '--branch', 'inspector');
+  await page.eval("location.hash = '#/map?mode=diff&rev=status-browser'");
+  await page.click('[data-bucket="added"]');
+  await page.until("document.querySelector('[data-bucket=added]')?.getAttribute('aria-pressed') === 'true'");
+  await page.until("document.querySelector('.status-card-added .status-card-key')?.textContent === 'status-home'");
+  await page.click('.status-card-added .status-card-actions button');
+  await page.until(`(async () => {
+    const status = await fetch('/api/v1/status?head=status-browser').then(r => r.json());
+    return status.items?.some(item => item.key === 'status-home' && item.approved);
+  })()`);
+  await page.eval(`[...document.querySelectorAll('.status-actions button')]
+    .find(button => button.textContent === 'Re-capture').click()`);
+  await page.until(`(async () => {
+    const activity = await fetch('/api/v1/operations').then(r => r.json());
+    return activity.operations?.some(item => item.name === 'snapshot' && item.caller === 'ui' && item.status === 'succeeded');
+  })()`);
+  console.log('[Browser Verification] Overview filtering, approval, and snapshot jobs passed.');
+}
+
 async function main() {
   let createdTempProject = null;
   let projectDir = process.env.PROJECT_DIR;
@@ -670,15 +696,18 @@ async function main() {
   const gobsCmd = resolveGobsCommand(projectDir, serverPort);
   console.log(`[Browser Verification] Launching server: ${gobsCmd.cmd} ${gobsCmd.args.join(' ')}`);
 
-  const gobsProc = spawn(gobsCmd.cmd, gobsCmd.args, {
-    cwd: path.resolve(__dirname, '..'),
-    stdio: ['ignore', 'pipe', 'pipe'],
-  });
-
-  gobsProc.stderr.on('data', (d) => process.stderr.write(`[framediff stderr] ${d}`));
-  gobsProc.stdout.on('data', (d) => process.stdout.write(`[framediff stdout] ${d}`));
-
   const baseUrl = `http://127.0.0.1:${serverPort}`;
+  function startServer() {
+    const proc = spawn(gobsCmd.cmd, gobsCmd.args, {
+      cwd: path.resolve(__dirname, '..'),
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    proc.stderr.on('data', (d) => process.stderr.write(`[framediff stderr] ${d}`));
+    proc.stdout.on('data', (d) => process.stdout.write(`[framediff stdout] ${d}`));
+    return proc;
+  }
+
+  let gobsProc = startServer();
   await waitForUrl(`${baseUrl}/api/v1/session`);
   console.log(`[Browser Verification] framediff ui server is ready at ${baseUrl}`);
 
@@ -727,9 +756,12 @@ async function main() {
 
     // Navigate to capture detail: cap_0001_820703
     console.log('[Browser Verification] 4. Navigating to Capture Detail cap_0001_820703...');
-    await page.eval("window.location.hash = '#/captures/cap_0001_820703'");
-    await page.until("!!document.querySelector('video')");
-    await delay(800);
+    await page.send("Page.navigate", { url: `${baseUrl}/captures/cap_0001_820703?t=600` });
+    await page.until("Math.abs(document.querySelector('video')?.currentTime - 0.6) < 0.05");
+    await page.eval("window.initialVideo = document.querySelector('video'); true");
+    await page.click('#fit-zoom-btn');
+    await page.until("window.initialVideo === document.querySelector('video') && initialVideo.style.objectFit === 'none'");
+    await page.click('#fit-zoom-btn');
 
     // Seek to 600ms and click event
     console.log('[Browser Verification] 5. Interacting with timeline and fountain_observed event...');
@@ -740,9 +772,33 @@ async function main() {
 
     // Extract exact frame
     console.log('[Browser Verification] 6. Extracting exact frame @ 600ms...');
+    await page.until("document.querySelector('#sync-pill')?.dataset.state === 'synced'");
+    await page.eval(`
+      (() => {
+        const original = window.fetch;
+        window.sessionReads = 0;
+        window.framePosts = 0;
+        window.fetch = (input, options) => {
+          if (input === '/api/v1/session') window.sessionReads++;
+          if (input === '/api/v1/derivations/frame' && window.framePosts++ === 0) {
+            const headers = new Headers(options.headers);
+            headers.set('X-CSRF-Token', 'expired-local-session');
+            return original(input, {...options, headers});
+          }
+          return original(input, options);
+        };
+      })()
+    `);
+    const exited = once(gobsProc, 'exit', { signal: AbortSignal.timeout(10000) });
+    gobsProc.kill('SIGINT');
+    await exited;
+    await page.until("document.querySelector('#sync-pill')?.dataset.state === 'reconnecting'");
+    gobsProc = startServer();
+    await waitForUrl(`${baseUrl}/api/v1/session`);
+    await page.until("window.sessionReads >= 1 && document.querySelector('#sync-pill')?.dataset.state === 'synced'");
     await page.click('#extract-frame-btn');
     await page.until("!!document.querySelector('#active-image')", 20000);
-    await page.until("document.querySelector('#decoded-frame')?.textContent.includes('· PTS ')");
+    await page.until("document.querySelector('#decoded-frame')?.textContent.includes('· PTS ') && window.framePosts === 2");
     console.log('[Browser Verification] Frame extracted with measured timing.');
 
     // Perform interactive crop
@@ -800,7 +856,7 @@ async function main() {
     // Test Mobile / Narrow Viewport (390x844)
     console.log('[Browser Verification] 11. Testing Mobile Viewport (390x844)...');
     await page.setViewport(390, 844, true);
-    await page.eval("window.location.hash = '#/captures/cap_0001_820703'");
+    await page.eval("history.replaceState(null, '', '/'); window.location.hash = '#/captures/cap_0001_820703'");
     await page.until("!!document.querySelector('.capture-detail-layout')");
     await delay(800);
 
@@ -812,6 +868,7 @@ async function main() {
     if (createdTempProject) {
       await verifyRecordedRoutes(page, projectDir, gobsCmd);
       await verifyVisualHistory(page, projectDir, gobsCmd, screenshotsDir);
+      await verifyOverview(page, projectDir, gobsCmd);
     }
     console.log('[Browser Verification] All browser journey checks completed successfully!');
   } finally {

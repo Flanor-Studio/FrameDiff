@@ -56,12 +56,16 @@ export function renderActivityView(container: HTMLElement) {
   const statusFilter = container.querySelector("#status-filter") as HTMLSelectElement;
   const contentDiv = container.querySelector("#ops-content") as HTMLElement;
 
+  let requestId = 0;
   async function loadOperations() {
+    const id = ++requestId;
     try {
       const res = await api.listOperations({ limit: 100 });
+      if (id !== requestId || !container.isConnected) return;
       operations = res.operations || [];
       render();
     } catch (err: any) {
+      if (id !== requestId || !container.isConnected) return;
       contentDiv.innerHTML = `<div class="notice-box danger">Failed loading operations: ${html(err.message)}</div>`;
     }
   }

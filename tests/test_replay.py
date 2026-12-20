@@ -74,7 +74,7 @@ print(json.dumps(dict(ok=True, operation=request["operation"])))
     assert level["actions"][0]["target"] == "title"
     assert level["capture_id"] == first["journeys"][0]["capture_id"]
 
-    with TestClient(create_app(mock_project)) as browser:
+    with TestClient(create_app(mock_project), base_url="http://localhost") as browser:
         assert browser.get("/api/v1/replay").json()["data"] == first
         assert browser.get(f"/api/v1/media/{click['clip']}").content
         assert browser.get(f"/api/v1/media/{level['poster']}").content.startswith(b"\x89PNG")

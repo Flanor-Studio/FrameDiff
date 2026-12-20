@@ -7,7 +7,9 @@ from __future__ import annotations
 
 import datetime
 from typing import Any, Dict, List, Literal, Optional, Tuple
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+
+from framediff import __version__
 
 SCHEMA_VERSION = 1
 CAPTURE_BUNDLE_VERSION = 2
@@ -20,13 +22,22 @@ class FrameIdentity(BaseModel):
 
     video_sha256: str
     decoder_version: str
-    ordinal: int
+    ordinal: int = Field(ge=0, strict=True)
     pts: int
     time_base: Tuple[int, int]
+
+    @field_validator("time_base")
+    @classmethod
+    def positive_time_base(cls, value: Tuple[int, int]) -> Tuple[int, int]:
+        if min(value) <= 0:
+            raise ValueError("Frame time base must have a positive numerator and denominator")
+        return value
 
 
 class FrameSelection(BaseModel):
     """Requested and measured time relative to the first presented frame."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     identity: FrameIdentity
     requested_ms: float
@@ -35,6 +46,8 @@ class FrameSelection(BaseModel):
 
 class Alignment(BaseModel):
     """How a gameplay selector maps to a requested video-relative time."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     basis: Literal["manual_timestamp", "video_relative_event", "simulation_frame_map"]
     requested_ms: float
@@ -75,12 +88,14 @@ class Artifact(BaseModel):
     transform_params: Optional[Dict[str, Any]] = None
     derivation_version: Optional[int] = None
     legacy: Optional[bool] = None
-    tool_version: str = "0.1.0"
+    tool_version: str = Field(default_factory=lambda: __version__)
     content_hash: Optional[str] = None
 
 
 class TimeSync(BaseModel):
     """Synchronization metadata connecting gameplay events to recording timeline."""
+
+    model_config = ConfigDict(allow_inf_nan=False)
 
     event_clock: Optional[Literal["video_relative", "simulation"]] = None
     recording_start_epoch_ms: Optional[int] = None
@@ -116,14 +131,14 @@ class CaptureManifest(BaseModel):
 class GameplayEvent(BaseModel):
     """Single gameplay event occurring along the timeline."""
 
-    model_config = {"extra": "allow"}
+    model_config = ConfigDict(extra="allow", allow_inf_nan=False)
 
-    timestamp_ms: int
+    timestamp_ms: int | float
     event: str
     source_order: Optional[int] = None
     occurrence: Optional[int] = None
     sim_tick: Optional[int] = None
-    sim_time_ms: Optional[int] = None
+    sim_time_ms: int | float | None = None
     data: Optional[Dict[str, Any]] = None
 
 

@@ -607,3 +607,72 @@ def test_bounded_subprocess_timeout(cfr_fixture, tmp_path: Path):
     _FRAME_INDEX_CACHE.clear()
     with pytest.raises(TimeoutError):
         build_frame_index(video_path, timeout=0.000001)
+
+
+def test_decode_frame_to_literal_percent_filename(cfr_fixture, tmp_path):
+    video, _ = cfr_fixture
+    output = tmp_path / "100%hp.png"
+    selection = select_frame(build_frame_index(video), 0)
+    decoded, = decode_frames(video, [(selection, output)])
+    assert Path(decoded["path"]) == output
+    assert output.is_file()
+
+
+def test_probe_webm_without_container_duration(tmp_path):
+    video = tmp_path / "-capture.webm"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "color=size=64x48:rate=10",
+                    "-frames:v", "3", "-c:v", "libvpx", "-live", "1", str(video)],
+                   check=True, capture_output=True)
+    assert probe_media(video)["duration_ms"] == 300
+
+def test_interval_extraction_clamps_and_keeps_existing_output(tmp_path):
+    source = tmp_path / "-odd%clip.mkv"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc=size=51x71:rate=5",
+                    "-t", "4", "-vf", "setsar=2", "-c:v", "libx264", "-pix_fmt", "yuv444p",
+                    str(source)], check=True)
+    index = build_frame_index(source)
+    sample = select_frame(index, 3200)
+    frame = tmp_path / "-frame%d.png"
+    assert decode_frames(source, [(sample, frame)])[0]["frame"]["identity"]["pts"] == sample.identity.pts
+    assert probe_media(source)["height"] == 71
+    clip = tmp_path / "clip.mp4"
+    report = extract_clip(source, clip, -400, 400)
+    assert report["duration_ms"] == 400
+    assert probe_media(clip)["duration_ms"] == 400
+    assert (report["width"], report["height"]) == (52, 72)
+    audio = tmp_path / "audio.wav"
+    audio.write_bytes(b"existing")
+    with pytest.raises(ValueError, match="no audio stream"):
+        extract_audio(source, audio, -400, 400)
+    assert audio.read_bytes() == b"existing"
+    with pytest.raises(ValueError, match="Invalid interval"):
+        extract_clip(source, clip, -400, -1)
+
+
+def test_crop_coordinates_follow_exif_orientation(tmp_path):
+    source = tmp_path / "rotated.jpg"
+    exif = Image.Exif()
+    exif[274] = 6
+    Image.new("RGB", (18, 30), (200, 30, 0)).save(source, exif=exif)
+    target = tmp_path / "crop.png"
+    assert crop_image(source, target, (25, 0, 5, 6))["crop_rect"] == (25, 0, 5, 6)
+    with Image.open(target) as cropped:
+        assert cropped.size == (5, 6)
+
+
+def test_webm_without_duration_can_be_indexed(tmp_path):
+    source = tmp_path / "live.webm"
+    subprocess.run(["ffmpeg", "-v", "error", "-f", "lavfi", "-i", "testsrc2=size=48x32:rate=5",
+                    "-t", "1", "-c:v", "libvpx", "-live", "1", str(source)], check=True)
+    assert probe_media(source)["duration_ms"] == 1000
+    assert build_frame_index(source).frame_count == 5
+
+
+def test_probe_rejects_empty_or_truncated_video(tmp_path, cfr_fixture):
+    damaged = tmp_path / "corrupt.mp4"
+    for content in (b"", cfr_fixture[0].read_bytes()[:64]):
+        damaged.write_bytes(content)
+        with pytest.raises(RuntimeError, match="ffprobe"):
+            probe_media(damaged)
+        with pytest.raises(RuntimeError, match="ffprobe"):
+            build_frame_index(damaged)

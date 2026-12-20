@@ -153,14 +153,25 @@ def test_ci_cli_fixture_and_failure_codes(tmp_path):
     assert report["policy"]["require_review"]
     assert len(report["observations"]) == failed["observations_total"]
     assert "#/review?" in (reports / "review.md").read_text()
-    retry = subprocess.run([*exe[:-1], "ci-evaluate", str(reports / "review.json")], capture_output=True, text=True)
-    assert retry.returncode == 1
-    assert json.loads(retry.stdout)["data"]["counts"] == failed["counts"]
+    stdout_report = tmp_path / "stdout.json"
+    stdout_report.write_text(json.dumps({"ok": False, "data": failed}))
+    for path in (reports / "review.json", stdout_report):
+        retry = subprocess.run([*exe[:-1], "ci-evaluate", str(path)], capture_output=True, text=True)
+        assert retry.returncode == 1
+        assert json.loads(retry.stdout)["data"]["counts"] == failed["counts"]
     broken = tmp_path / "broken.json"
     broken.write_text(json.dumps(dict(schema_version=1, clips=[], recording_error="Window exited")))
     code, failure = invoke(broken, policies, "--report-dir", str(reports))
     assert code == 2 and failure["status"] == "recording_failure"
     assert "Window exited" in (reports / "review.md").read_text()
+    assert failure["schema_version"] == 1
+    retry = subprocess.run([*exe[:-1], "ci-evaluate", str(reports / "review.json")], capture_output=True, text=True)
+    assert retry.returncode == 2
+    assert json.loads(retry.stdout)["data"]["status"] == "recording_failure"
+    code, checkout_failure = invoke(fixture / "session.json", policies, "--producer-checkout",
+                                    str(tmp_path / "missing-checkout"), "--report-dir", str(reports))
+    assert code == 2 and checkout_failure["schema_version"] == 1
+    assert json.loads((reports / "review.json").read_text()) == checkout_failure
 
 
 def test_ci_worker_shards_reject_incomplete_or_changed_inputs(history, declaration, tmp_path):
@@ -193,3 +204,30 @@ def test_ci_worker_shards_reject_incomplete_or_changed_inputs(history, declarati
     (parts[0].parent / "frame.png").write_bytes(b"interrupted upload")
     with pytest.raises(ValueError, match="changed shard input"):
         assemble(coordinator, parts)
+
+
+def test_ci_pixel_policy_and_changed_recording_key(history, declaration, tmp_path):
+    image = tmp_path / "game.png"
+    Image.new("RGB", (16, 16), "black").save(image)
+    clip = dict(file=image.name, run="shot", subject="home")
+    first = ci(history, session([clip]), declaration, tmp_path)
+    approved = first["observations"][0]["observation"]
+    history.apply(Submission(revision="r1", branch="main",
+        review=ReviewChange(action="approve", observation=approved, reviewer="test", reason="baseline", expected=[])), tmp_path)
+    history.apply(Submission(revision="r1", policies=[
+        dict(subject="home", reason="One pixel allowed", allowed_changed_ratio=0.01)]), tmp_path)
+
+    s = session([clip], "r2", parents=["r1"])
+    changed = Image.new("RGB", (16, 16), "black")
+    changed.putpixel((0, 0), (255, 255, 255))
+    changed.save(image)
+    tolerated = ci(history, s, declaration, tmp_path)
+    assert tolerated["exit_code"] == 0 and tolerated["counts"]["unchanged"] == 1
+    Image.new("RGB", (16, 16), "white").save(image)
+    rerun = ci(history, s, declaration, tmp_path)
+    assert rerun["record"] != tolerated["record"]
+    assert rerun["exit_code"] == 1 and rerun["counts"]["visual_change"] == 1
+    assert ci(history, s, declaration, tmp_path)["record"] == rerun["record"]
+
+    failure = ci(history, s, declaration, tmp_path, checkout=tmp_path / "missing")
+    assert failure["schema_version"] == 1 and failure["exit_code"] == 2

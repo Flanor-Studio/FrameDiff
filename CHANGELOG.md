@@ -5,6 +5,17 @@ All notable changes to FrameDiff will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.1] - 2026-12-20
+
+### Fixed
+
+- Enforce loopback host and origin checks in the Inspector, including IPv6 and port matching. Require a session token for inspection requests and refresh expired tokens automatically.
+- Protect project paths, capture metadata, and imported evidence. Preserve existing capture settings unless `init --force` is used, and coordinate concurrent SQLite writes and legacy config migration.
+- Stream media with HTTP range and HEAD support. Fix nested Inspector links, video seeking, zoom and crop coordinates, and view cleanup.
+- Bound frame-index and preview caches, X11 recording size, and embedded HTML previews. Improve FFmpeg and Wayland error handling and publish complete clips, reports, and replay metadata atomically.
+- Apply pixel policies and native crop regions consistently in reviews and CI. Fix transparent comparison pixels, frame timing, search cursors, and variant-specific approvals.
+- Restore consistent JSON for piped CLI output, report failed audits with a nonzero exit code, and preserve installed extras when updating. Package the optional MCP support as `framediff[mcp]`.
+
 ## [0.4.0] - 2026-12-20
 
 ### Added

@@ -121,7 +121,9 @@ def test_report_does_not_change_verdict(run, tmp_path):
         submission = tmp_path / "map.json"
         submission.write_text(json.dumps(data))
         run("history", "apply", submission)
-    assert run("verify", code=2) == run("verify", "--html", tmp_path / "report.html", code=2)
+    plain = run("verify")
+    assert plain["counts"] == {"unchanged": 1}
+    assert plain == run("verify", "--html", tmp_path / "report.html")
 
 
 def test_record_branches_share_automatic_screens(tmp_path, monkeypatch, capsys):
@@ -155,3 +157,26 @@ def test_library_sort_before_pagination(tmp_path):
     for key in ("events_count", "build"):
         page = list_captures_service(store, catalog, sort_by=key, sort_desc=True, limit=1)
         assert page["captures"][0]["capture_id"] == "game2"
+
+def test_html_report_publishes_only_complete_output_and_escapes_mime(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from framediff import quick
+
+    target = tmp_path / "report.html"
+    obs = dict(id="original", event=None, start_ms=None, end_ms=None, variant={}, revision="head")
+    issue = dict(subject="menu", key="menu", status="changed", head={"exact": obs})
+    monkeypatch.setattr(quick, "annotations", lambda *_: [])
+    mime = 'image/png; description="quoted"'
+    reader = SimpleNamespace(_history=None,
+                             evidence=lambda *_, **kw: {"artifacts": [dict(mime=mime, id="preview", bytes=1)]})
+
+    def fail(_):
+        raise RuntimeError("artifact temporarily unavailable")
+
+    reader.artifact_bytes = fail
+    with pytest.raises(RuntimeError, match="temporarily"):
+        quick.report(reader, target, "head", "base", {"head": {}, "base": {}}, {}, [issue])
+    assert not list(tmp_path.iterdir())
+    reader.artifact_bytes = lambda _: b"x"
+    quick.report(reader, target, "head", "base", {"head": {}, "base": {}}, {}, [issue])
+    assert 'description=&quot;quoted&quot;' in target.read_text()

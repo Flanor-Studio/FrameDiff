@@ -8,27 +8,25 @@ from __future__ import annotations
 
 import asyncio
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import asynccontextmanager
 from threading import BoundedSemaphore, Lock
 import json
 import logging
-import mimetypes
-import os
 from pathlib import Path
-import re
 import secrets
 import time
 from typing import Any, Dict, List, Literal, Optional, Tuple
+from urllib.parse import urlsplit
 import uuid
 
-from fastapi import Depends, FastAPI, Header, HTTPException, Query, Request, Response, status
-from fastapi.middleware.cors import CORSMiddleware
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, Field
 
 from framediff import __version__
 from framediff.catalog import Catalog
-from framediff.contracts import ProjectConfig, SelectionError
+from framediff.contracts import SelectionError
 from framediff.service import (
     compare_captures_service,
     crop_service,
@@ -40,7 +38,6 @@ from framediff.service import (
     get_capture_service,
     inspect_service,
     list_captures_service,
-    overview_service,
     sync_captures_from_disk,
 )
 from framediff.store import ArtifactStore, find_config_file, find_project_root, load_project_config
@@ -96,10 +93,10 @@ class CompareRequest(BaseModel):
 
 class ReviewCreateRequest(BaseModel):
     review_id: Optional[str] = None
-    target_type: str = Field(description="capture, artifact, or comparison")
+    target_type: Literal["capture", "artifact", "comparison"]
     target_id: str
     reviewer: str
-    decision: str = Field(description="accepted, needs_work, or inconclusive")
+    decision: Literal["accepted", "needs_work", "inconclusive"]
     observations: Optional[str] = None
     hypotheses: Optional[str] = None
     limitations: Optional[str] = None
@@ -141,6 +138,23 @@ class JobState:
         }
 
 
+def loopback_origin(url: str, *, authority_only: bool) -> tuple[str, int] | None:
+    if any(ord(char) <= 32 or ord(char) == 127 for char in url):
+        return None
+    try:
+        parsed = urlsplit(url)
+        if (
+            parsed.scheme == "http"
+            and parsed.hostname in ("127.0.0.1", "localhost", "::1")
+            and parsed.username is None
+            and (not authority_only or parsed.netloc == url.split("://", 1)[-1])
+        ):
+            return parsed.hostname, parsed.port if parsed.port is not None else 80
+    except ValueError:
+        pass
+    return None
+
+
 def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     """Create and configure the local FastAPI Inspector application."""
     root = find_project_root(project_dir)
@@ -162,18 +176,32 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     # Pre-sync disk captures
     sync_captures_from_disk(store, catalog)
 
+    executor: ThreadPoolExecutor | None = None
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        nonlocal executor
+        try:
+            yield
+        finally:
+            if executor is not None:
+                await asyncio.to_thread(executor.shutdown)
+                executor = None
+
     app = FastAPI(
         title="FrameDiff inspector",
         description="Local evidence inspector for framediff captures",
         version=__version__,
+        lifespan=lifespan,
     )
+
+    app.state.stop_event_streams = lambda: False
 
     # Session CSRF token
     session_csrf_token = secrets.token_urlsafe(32)
 
     # In-memory background jobs
     jobs: Dict[str, JobState] = {}
-    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="gobs_worker")
     job_slots = BoundedSemaphore(18)
     jobs_lock = Lock()
 
@@ -196,44 +224,30 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     # -----------------------------------------------------------------------
     @app.middleware("http")
     async def security_middleware(request: Request, call_next):
-        # 1. Host header validation: bind strictly to loopback
         host = request.headers.get("host", "")
-        # Remove port if present
-        host_name = host.split(":")[0].lower()
-        if host_name not in ("127.0.0.1", "localhost", "testserver"):
-            return JSONResponse(
-                status_code=403,
-                content={"ok": False, "error": f"Invalid Host header: {host}. Loopback only."},
-            )
+        expected_origin = loopback_origin(f"http://{host}", authority_only=True) if host else None
+        if expected_origin is None:
+            return JSONResponse({"ok": False, "error": "Invalid Host header. Loopback only."}, status_code=403)
 
-        # 2. CSRF / Origin validation for mutating requests
-        if request.method in ("POST", "PUT", "DELETE", "PATCH"):
-            # Check Origin / Referer
+        mutates = request.method in ("POST", "PUT", "DELETE", "PATCH")
+        if mutates or request.url.path.startswith("/api/"):
             origin = request.headers.get("origin")
             referer = request.headers.get("referer")
-            if origin:
-                if not (origin.startswith("http://127.0.0.1") or origin.startswith("http://localhost") or origin == "http://testserver"):
-                    return JSONResponse(
-                        status_code=403,
-                        content={"ok": False, "error": f"Cross-origin mutation rejected: {origin}"},
-                    )
-            elif referer:
-                if not (referer.startswith("http://127.0.0.1") or referer.startswith("http://localhost") or referer.startswith("http://testserver")):
-                    return JSONResponse(
-                        status_code=403,
-                        content={"ok": False, "error": f"Cross-origin referer rejected: {referer}"},
-                    )
+            source = origin if origin is not None else referer
+            if (request.headers.get("sec-fetch-site") in ("cross-site", "same-site")
+                or (source is not None and loopback_origin(source, authority_only=origin is not None) != expected_origin)):
+                error = "Cross-origin mutation rejected" if mutates else "Cross-origin API request rejected"
+                return JSONResponse({"ok": False, "error": error}, status_code=403)
 
-            # Check X-CSRF-Token header
-            token = request.headers.get("x-csrf-token")
-            if token != session_csrf_token:
+        if mutates:
+            token = request.headers.get("x-csrf-token", "").encode("latin-1")
+            if not secrets.compare_digest(token, session_csrf_token.encode("ascii")):
                 return JSONResponse(
+                    {"ok": False, "error": "Invalid or missing X-CSRF-Token header.", "code": "invalid_csrf"},
                     status_code=403,
-                    content={"ok": False, "error": "Invalid or missing X-CSRF-Token header."},
                 )
 
-        response = await call_next(request)
-        return response
+        return await call_next(request)
 
     # -----------------------------------------------------------------------
     # API Routes
@@ -243,8 +257,9 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     app.include_router(history_router(store, catalog, config.project_id, on_change=notify_state_changed))
 
     @app.get("/api/v1/session")
-    def get_session():
+    def get_session(response: Response):
         """Bootstrap endpoint providing CSRF token and active project context."""
+        response.headers["Cache-Control"] = "no-store"
         live_cfg = load_project_config(root)
         cfg_file = find_config_file(root)
         capture_summary = None
@@ -289,14 +304,14 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
 
         async def event_generator():
             try:
-                last_fp = store_fingerprint(catalog, store)
+                last_fp = await asyncio.to_thread(store_fingerprint, catalog, store)
                 yield f"event: hello\ndata: {json.dumps(last_fp)}\n\n"
                 emitted = 1
                 if max_events is not None and emitted >= max_events:
                     return
 
                 last_keepalive = time.monotonic()
-                while True:
+                while not request.app.state.stop_event_streams():
                     if await request.is_disconnected():
                         break
                     wake_event.clear()
@@ -308,7 +323,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
                     if await request.is_disconnected():
                         break
 
-                    current_fp = store_fingerprint(catalog, store)
+                    current_fp = await asyncio.to_thread(store_fingerprint, catalog, store)
                     if current_fp["state_version"] != last_fp["state_version"]:
                         last_fp = current_fp
                         last_keepalive = time.monotonic()
@@ -355,7 +370,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
         limit: int = Query(default=50, ge=1, le=200),
         offset: int = Query(default=0, ge=0),
     ):
-        """List captures with metadata, filters, pagination, and real-time disk discovery."""
+        """List captures with metadata, filters and pagination."""
         res = list_captures_service(
             store=store,
             catalog=catalog,
@@ -386,7 +401,10 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/v1/captures/{capture_id}/runtime")
     def get_capture_runtime(capture_id: str):
         """Get recorded runtime snapshot."""
-        runtime = store.load_runtime(capture_id)
+        try:
+            runtime = store.load_runtime(capture_id)
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
         return {"ok": True, "runtime": runtime}
 
     @app.get("/api/v1/artifacts/{artifact_id}")
@@ -401,8 +419,9 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     # Byte-Range Media Streaming
     # -----------------------------------------------------------------------
 
+    @app.head("/api/v1/media/{artifact_id}", include_in_schema=False)
     @app.get("/api/v1/media/{artifact_id}")
-    def stream_media(artifact_id: str, request: Request):
+    def stream_media(artifact_id: str):
         """Serve media with HTTP 206 partial content range requests and path confinement checks."""
         # 1. Resolve artifact path
         art = catalog.get_artifact(artifact_id)
@@ -412,7 +431,10 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
             # Check if artifact_id is a capture video e.g. cap_0001_820703_video
             if artifact_id.endswith("_video"):
                 cap_id = artifact_id[:-6]
-                vid_path = store.get_video_path(cap_id)
+                try:
+                    vid_path = store.get_video_path(cap_id)
+                except ValueError as exc:
+                    raise HTTPException(400, str(exc)) from exc
                 if vid_path and vid_path.is_file():
                     media_path = vid_path.resolve()
                 else:
@@ -442,73 +464,14 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
         if not media_path.is_file():
             raise HTTPException(status_code=404, detail="Media file does not exist on disk.")
 
-        file_size = media_path.stat().st_size
-        mime_type, _ = mimetypes.guess_type(str(media_path))
-        if not mime_type:
-            if media_path.suffix == ".mp4":
-                mime_type = "video/mp4"
-            elif media_path.suffix == ".png":
-                mime_type = "image/png"
-            elif media_path.suffix == ".wav":
-                mime_type = "audio/wav"
-            else:
-                mime_type = "application/octet-stream"
-
-        # 3. Handle Range Header
-        range_header = request.headers.get("range")
-        if range_header:
-            range_match = re.match(r"bytes=(\d+)-(\d*)", range_header.strip())
-            if range_match:
-                start_str, end_str = range_match.groups()
-                start = int(start_str)
-                end = int(end_str) if end_str else file_size - 1
-
-                if start >= file_size or start > end:
-                    return Response(
-                        status_code=416,
-                        headers={"Content-Range": f"bytes */{file_size}"},
-                    )
-
-                end = min(end, file_size - 1)
-                chunk_size = (end - start) + 1
-
-                def file_chunk_generator(path: Path, offset: int, length: int, chunk_bytes: int = 65536):
-                    with open(path, "rb") as f:
-                        f.seek(offset)
-                        bytes_left = length
-                        while bytes_left > 0:
-                            read_len = min(chunk_bytes, bytes_left)
-                            data = f.read(read_len)
-                            if not data:
-                                break
-                            bytes_left -= len(data)
-                            yield data
-
-                headers = {
-                    "Content-Range": f"bytes {start}-{end}/{file_size}",
-                    "Accept-Ranges": "bytes",
-                    "Content-Length": str(chunk_size),
-                    "Content-Type": mime_type,
-                }
-                return StreamingResponse(
-                    file_chunk_generator(media_path, start, chunk_size),
-                    status_code=206,
-                    headers=headers,
-                )
-
-        # Full content response
-        headers = {
-            "Accept-Ranges": "bytes",
-            "Content-Length": str(file_size),
-            "Content-Type": mime_type,
-        }
-        return FileResponse(path=str(media_path), headers=headers, media_type=mime_type)
+        return FileResponse(media_path)
 
     # -----------------------------------------------------------------------
     # Derivations and Background Worker
     # -----------------------------------------------------------------------
 
     def queue_job(name, req, run):
+        nonlocal executor
         if not job_slots.acquire(blocking=False):
             raise HTTPException(status_code=429, detail="Inspector job queue is full")
         job_id = f"job_{uuid.uuid4().hex}"
@@ -520,7 +483,9 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
                     if expired is not None:
                         del jobs[expired]
                 jobs[job_id] = job
-            executor.submit(run_job_task, job, run)
+                if executor is None:
+                    executor = ThreadPoolExecutor(max_workers=2, thread_name_prefix="framediff-worker")
+                executor.submit(run_job_task, job, run)
         except Exception:
             with jobs_lock:
                 jobs.pop(job_id, None)
@@ -529,33 +494,43 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
         return {"ok": True, "job_id": job_id, "status": "queued"}
 
     def run_job_task(job: JobState, run):
-        job.status = "running"
-        job.stage = "executing"
+        with jobs_lock:
+            job.status = "running"
+            job.stage = "executing"
         try:
-            job.result = run()
-            job.stage = "completed"
-            job.status = "succeeded"
-            notify_state_changed()
+            result = run()
+            with jobs_lock:
+                job.result = result
+                job.stage = "completed"
+                job.status = "succeeded"
         except Exception as exc:
             logger.warning("Background job %s failed: %s", job.job_id, exc)
-            job.error = str(exc)
-            if isinstance(exc, SelectionError):
-                job.error_details = exc.as_dict()
-            job.stage = "error"
-            job.status = "failed"
+            with jobs_lock:
+                job.error = str(exc)
+                if isinstance(exc, SelectionError):
+                    job.error_details = exc.as_dict()
+                job.stage = "error"
+                job.status = "failed"
         finally:
-            job.finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            with jobs_lock:
+                job.finished_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             job_slots.release()
+            notify_state_changed()
 
     def run_derivation(name, req, run):
         if req.run_async:
             return queue_job(name, req, run)
         try:
-            return run()
+            result = run()
         except SelectionError as exc:
             raise HTTPException(status_code=400, detail=exc.as_dict()) from exc
-        except Exception as exc:
+        except (ValueError, FileNotFoundError) as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
+        except Exception as exc:
+            logger.exception("Derivation %s failed", name)
+            raise HTTPException(status_code=500, detail="Derivation failed") from exc
+        notify_state_changed()
+        return result
 
     def artifact_result(result):
         artifact, operation = result
@@ -593,10 +568,9 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
 
     @app.post("/api/v1/derivations/audio")
     def derive_audio(req: AudioRequest):
-        try:
-            return artifact_result(extract_audio_service(store, catalog, req.capture_id, req.from_ms, req.to_ms, caller="ui"))
-        except Exception as exc:
-            raise HTTPException(status_code=400, detail=str(exc)) from exc
+        return run_derivation("extract_audio", req, lambda: artifact_result(
+            extract_audio_service(store, catalog, req.capture_id, req.from_ms, req.to_ms, caller="ui")
+        ))
 
     @app.post("/api/v1/derivations/compare")
     def derive_compare(req: CompareRequest):
@@ -613,10 +587,11 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     @app.get("/api/v1/jobs/{job_id}")
     def get_job(job_id: str):
         """Query background job progress and status."""
-        job = jobs.get(job_id)
-        if not job:
-            raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
-        return {"ok": True, "job": job.to_dict()}
+        with jobs_lock:
+            job = jobs.get(job_id)
+            if not job:
+                raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
+            return {"ok": True, "job": job.to_dict()}
 
     app.include_router(
         status_router(
@@ -693,7 +668,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     # Inspection and Assets
     # -----------------------------------------------------------------------
 
-    @app.get("/api/v1/inspect")
+    @app.post("/api/v1/inspect")
     def inspect_endpoint(
         capture_id: Optional[str] = None,
         object_name: Optional[str] = None,
@@ -709,7 +684,9 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
                 object_name=object_name,
                 scope=scope,
                 caller="ui",
+                catalog=catalog,
             )
+            notify_state_changed()
             return {"ok": True, "data": data, "operation": op_rec.model_dump()}
         except Exception as e:
             raise HTTPException(status_code=400, detail=str(e))
@@ -725,14 +702,20 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
         if assets_dir.is_dir():
             app.mount("/assets", StaticFiles(directory=str(assets_dir)), name="assets")
 
+        ui_dist_root = ui_dist_dir.resolve()
+
         @app.get("/{full_path:path}")
         def serve_ui(full_path: str):
-            # If path matches a file in ui_dist, serve it
-            target_file = ui_dist_dir / full_path
-            if full_path and target_file.is_file():
-                return FileResponse(target_file)
+            if full_path.startswith(("api/", "assets/")):
+                raise HTTPException(status_code=404, detail="Not found")
+            # Serve a real file only if it stays inside ui_dist (no absolute paths, '..' or symlink escapes)
+            if full_path and not full_path.startswith("/"):
+                raw = ui_dist_root / full_path
+                candidate = raw.resolve()
+                if candidate.is_relative_to(ui_dist_root) and candidate.is_file() and not raw.is_symlink():
+                    return FileResponse(candidate)
             # SPA fallback: return index.html for all client routes
-            return FileResponse(ui_dist_dir / "index.html")
+            return FileResponse(ui_dist_root / "index.html")
     else:
         # Development fallback when frontend is not yet built
         @app.get("/")

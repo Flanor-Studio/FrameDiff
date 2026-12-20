@@ -1,7 +1,7 @@
 import { html, identifier, jsonDetails, reviewBadge, shortId } from "../ui";
 import { api, Artifact, CaptureDetail, GameplayEvent, ReviewRecord } from "../api";
 
-export async function renderCaptureDetail(container: HTMLElement, captureId: string, initialParams: URLSearchParams) {
+export async function renderCaptureDetail(container: HTMLElement, captureId: string, initialParams: URLSearchParams, signal: AbortSignal) {
   container.innerHTML = `
     <div class="container">
       <div style="text-align: center; padding: 60px; color: var(--text-muted);">
@@ -121,7 +121,11 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
     return [...roots, ...detail.artifacts].map(a => row(a, 0)).join("");
   }
 
+  let mediaObserver: ResizeObserver | undefined;
+  signal.addEventListener("abort", () => mediaObserver?.disconnect(), { once: true });
   function renderView() {
+    if (signal.aborted) return;
+    mediaObserver?.disconnect();
     const measuredFrame = activeArtifact?.transform_params?.frame;
     container.innerHTML = `
       <div class="container">
@@ -233,23 +237,12 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                         50 ms &rarr;
                       </button>
                     </div>
-                    <div style="display: flex; gap: 8px;">
-                      <button id="open-crop-modal-btn" class="btn btn-sm" ${!activeArtifact || activeArtifact.kind !== "image" ? "disabled" : ""}>
-                        Crop Selection...
-                      </button>
-                      <button id="open-clip-modal-btn" class="btn btn-sm">
-                        Clip Interval...
-                      </button>
-                      <button id="open-audio-modal-btn" class="btn btn-sm" ${!hasAudio ? "disabled" : ""}>
-                        Audio Interval...
-                      </button>
-                    </div>
                   </div>
 
                   <div class="transport-clocks">
                     <span class="code-pill" id="seek-clock" title="Approximate HTML video seek"></span>
                     <span class="code-pill" id="sim-clock"></span>
-                    ${measuredFrame ? `<span class="code-pill" id="decoded-frame">Decoded ${Number(measuredFrame.actual_ms.toFixed(3))} ms · frame ${measuredFrame.identity.ordinal} · PTS ${measuredFrame.identity.pts}</span>` : ""}
+                    ${measuredFrame ? `<span class="code-pill" id="decoded-frame">Decoded ${Number(measuredFrame.actual_ms.toFixed(3))} ms · frame ${html(String(measuredFrame.identity.ordinal))} · PTS ${html(String(measuredFrame.identity.pts))}</span>` : ""}
                   </div>
                 </div>
               </div>
@@ -338,7 +331,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
                 <div class="notice-box info" style="margin-bottom: 10px; font-size: 12px;">
                   ${
                     detail.runtime_snapshot_timestamped
-                      ? `<strong>Recorded Runtime Snapshot (${detail.runtime.timestamp_ms ?? 0}ms, tick ${detail.runtime.sim_tick ?? 0}):</strong> Historical snapshot does not silently interpolate state across frames.`
+                      ? `<strong>Recorded Runtime Snapshot (${html(String(detail.runtime.timestamp_ms ?? 0))}ms, tick ${html(String(detail.runtime.sim_tick ?? 0))}):</strong> Historical snapshot does not silently interpolate state across frames.`
                       : "<strong>Capture-Level Snapshot:</strong> No specific timestamp recorded; represents overall scenario initial state. Does not update with frame selection."
                   }
                 </div>
@@ -487,19 +480,19 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
       if (showVideo && activeArtifact) {
         activeArtifact = null;
         container.querySelector("#decoded-frame")?.remove();
-        (container.querySelector("#open-crop-modal-btn") as HTMLButtonElement).disabled = true;
         isVideoMode = true;
         updateViewport();
         updateEvidenceSelection();
       }
       const video = viewportContainer.querySelector("video");
-      if (video) video.currentTime = targetMs / 1000;
+      if (video?.readyState) video.currentTime = targetMs / 1000;
       timelinePlayhead.style.left = `${durationMs ? targetMs / durationMs * 100 : 0}%`;
       updateClocks();
     }
 
     // Render viewport media
     function updateViewport() {
+      mediaObserver?.disconnect();
       playPauseBtn.disabled = !isVideoMode || !detail.video.available;
       playbackRate.disabled = playPauseBtn.disabled;
       if (volumeSlider) volumeSlider.disabled = playPauseBtn.disabled;
@@ -513,7 +506,13 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         `;
 
         const video = viewportContainer.querySelector("#main-video") as HTMLVideoElement;
-        if (!activeArtifact) video.currentTime = currentTimeMs / 1000.0;
+        if (!activeArtifact) {
+          const applySeek = () => {
+            if (video.isConnected) video.currentTime = currentTimeMs / 1000;
+          };
+          if (video.readyState) applySeek();
+          else video.addEventListener("loadedmetadata", applySeek, { once: true });
+        }
         video.playbackRate = rate;
         video.volume = volume;
         playPauseBtn.textContent = "Play";
@@ -544,7 +543,9 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         });
 
         playPauseBtn.onclick = () => {
-          if (video.paused) video.play();
+          if (video.paused) void video.play().catch(() => {
+            if (video.isConnected) playPauseBtn.textContent = "Play";
+          });
           else video.pause();
         };
 
@@ -568,8 +569,8 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
 
         viewportContainer.innerHTML = `
           <div style="position: relative; width: 100%; height: 100%; display: flex; align-items: center; justify-content: center;">
-            <img id="active-image" src="${api.getMediaUrl(activeArtifact.id)}" style="max-width: 100%; max-height: 100%; ${isZoomed ? "object-fit: none;" : "object-fit: contain;"} user-select: none;" />
-            <canvas id="crop-canvas" class="crop-overlay-canvas"></canvas>
+            <img id="active-image" src="${api.getMediaUrl(activeArtifact.id)}" style="width: 100%; height: 100%; ${isZoomed ? "object-fit: none;" : "object-fit: contain;"} user-select: none;" />
+            <canvas id="crop-canvas" class="crop-overlay-canvas" style="touch-action: none;"></canvas>
           </div>
         `;
 
@@ -590,7 +591,9 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
     // Toggle Fit / Zoom
     fitZoomBtn.onclick = () => {
       isZoomed = !isZoomed;
-      updateViewport();
+      const media = viewportContainer.querySelector<HTMLElement>("video, img");
+      if (media) media.style.objectFit = isZoomed ? "none" : "contain";
+      viewportContainer.querySelector("#crop-canvas")?.dispatchEvent(new Event("crop-resize"));
     };
 
     viewVideoBtn.onclick = () => {
@@ -614,9 +617,10 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         drawSelection();
       }
 
-      window.addEventListener("resize", resizeCanvas);
+      mediaObserver = new ResizeObserver(resizeCanvas);
+      mediaObserver.observe(canvas);
+      canvas.addEventListener("crop-resize", resizeCanvas);
       img.onload = resizeCanvas;
-      resizeCanvas();
 
       let isDrawing = false;
       let startX = 0;
@@ -628,9 +632,9 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
       function getImageRenderBox() {
         const cW = canvas.width;
         const cH = canvas.height;
-        const nW = img.naturalWidth || 1440;
-        const nH = img.naturalHeight || 900;
-        const scale = Math.min(cW / nW, cH / nH);
+        const nW = img.naturalWidth;
+        const nH = img.naturalHeight;
+        const scale = isZoomed ? 1 : Math.min(cW / (nW || 1), cH / (nH || 1));
         const rW = nW * scale;
         const rH = nH * scale;
         const offsetX = (cW - rW) / 2;
@@ -662,15 +666,17 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         ctx!.strokeRect(screenX, screenY, screenW, screenH);
       }
 
-      canvas.onmousedown = (e) => {
+      canvas.onpointerdown = (e) => {
+        if (e.button !== 0 || !e.isPrimary || !img.naturalWidth) return;
+        canvas.setPointerCapture(e.pointerId);
         const rect = canvas.getBoundingClientRect();
         startX = e.clientX - rect.left;
         startY = e.clientY - rect.top;
         isDrawing = true;
       };
 
-      canvas.onmousemove = (e) => {
-        if (!isDrawing) return;
+      canvas.onpointermove = (e) => {
+        if (!isDrawing || !canvas.hasPointerCapture(e.pointerId)) return;
         const rect = canvas.getBoundingClientRect();
         currentX = e.clientX - rect.left;
         currentY = e.clientY - rect.top;
@@ -678,14 +684,12 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         const box = getImageRenderBox();
         const left = Math.min(startX, currentX);
         const top = Math.min(startY, currentY);
-        const w = Math.abs(currentX - startX);
-        const h = Math.abs(currentY - startY);
-
-        // Map to original image pixels
-        const imgX = Math.max(0, Math.round((left - box.offsetX) / box.scale));
-        const imgY = Math.max(0, Math.round((top - box.offsetY) / box.scale));
-        const imgW = Math.min(box.nW - imgX, Math.round(w / box.scale));
-        const imgH = Math.min(box.nH - imgY, Math.round(h / box.scale));
+        const imageX = (x: number) => Math.min(box.nW, Math.max(0, Math.round((x - box.offsetX) / box.scale)));
+        const imageY = (y: number) => Math.min(box.nH, Math.max(0, Math.round((y - box.offsetY) / box.scale)));
+        const imgX = imageX(left);
+        const imgY = imageY(top);
+        const imgW = imageX(Math.max(startX, currentX)) - imgX;
+        const imgH = imageY(Math.max(startY, currentY)) - imgY;
 
         if (imgW > 0 && imgH > 0) {
           cropX.value = String(imgX);
@@ -696,7 +700,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         }
       };
 
-      canvas.onmouseup = () => {
+      canvas.onlostpointercapture = () => {
         isDrawing = false;
         drawSelection();
       };
@@ -705,7 +709,7 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
         input.oninput = drawSelection;
       });
 
-      drawSelection();
+      resizeCanvas();
     }
 
     // Apply crop button
@@ -803,9 +807,14 @@ export async function renderCaptureDetail(container: HTMLElement, captureId: str
     };
 
     // Copy CLI command
-    copyCliBtn.onclick = () => {
+    copyCliBtn.onclick = async () => {
       const cmd = `framediff frame ${captureId} --at-ms ${currentTimeMs}`;
-      navigator.clipboard.writeText(cmd);
+      try {
+        await navigator.clipboard.writeText(cmd);
+      } catch {
+        copyCliBtn.textContent = "Copy failed";
+        return;
+      }
       copyCliBtn.textContent = "Copied!";
       setTimeout(() => {
         copyCliBtn.textContent = "Copy CLI Cmd";

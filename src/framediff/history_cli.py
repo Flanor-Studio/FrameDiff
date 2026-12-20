@@ -43,7 +43,9 @@ def add_parsers(commands):
     target.add_argument("--merge-base", metavar="OTHER_REVISION")
     target.add_argument("--against-approved", metavar="BRANCH")
     changes.add_argument("--variant", help="Exact observed dimensions as a JSON object")
-    changes.add_argument("--crop", action="store_true", help="Compare the common marked region at native scale")
+    crop_mode = changes.add_mutually_exclusive_group()
+    crop_mode.add_argument("--crop", action="store_true", default=None, help="Compare the common marked region at native scale")
+    crop_mode.add_argument("--full-frame", dest="crop", action="store_false", help="Compare the full native viewport")
     changes.add_argument("--flow", help="List branch changes in a named flow")
     diff = commands.add_parser("diff", help="Inspect pixel diff, SSIM, or motion timing for changed items")
     diff.add_argument("subject", nargs="?")
@@ -156,7 +158,7 @@ def add_parsers(commands):
     observe.add_argument("--at-ms", type=float)
     observe.add_argument("--end-ms", type=float)
     observe.add_argument("--region", type=int, nargs=4, metavar=("X", "Y", "WIDTH", "HEIGHT"))
-    observe.add_argument("--variant", type=json.loads, default={})
+    observe.add_argument("--variant", type=json.loads)
     observe.add_argument("--event", help="Recorded name of the event associated with the mark")
     observe.add_argument("--occurrence", type=int)
     observe.add_argument("--run")
@@ -170,6 +172,7 @@ def git(checkout, *args):
 
 
 def working_tree_digest(checkout, artifact_dir, head):
+    checkout, artifact_dir = Path(checkout).resolve(), Path(artifact_dir).resolve()
     changes = git(checkout, "diff", "--binary", "--no-ext-diff", "--no-textconv",
                   "--ignore-submodules=none", "--submodule=short", head)
     dirty = hashlib.sha256(changes)
@@ -177,7 +180,7 @@ def working_tree_digest(checkout, artifact_dir, head):
     untracked = False
     for name in sorted(filter(None, files)):
         path = checkout / name.decode(errors="surrogateescape")
-        if path.is_relative_to(artifact_dir):
+        if path.is_relative_to(artifact_dir) or (not path.is_symlink() and not path.is_file()):
             continue
         contents = path.readlink().as_posix().encode(errors="surrogateescape") if path.is_symlink() else path.read_bytes()
         dirty.update(name + b"\0" + hashlib.sha256(contents).digest())
@@ -288,7 +291,7 @@ def run(args, config, store, catalog):
         from .history_pixels import compare_with_pixels
 
         if args.command == "diff" or not (args.base or args.merge_base or args.against_approved):
-            if args.command == "changes" and (args.flow or args.head_observation or args.crop):
+            if args.command == "changes" and (args.flow or args.head_observation or args.crop is not None):
                 raise HistoryQueryError("invalid_query", "Select a comparison target for these options")
             if not args.subject:
                 return reader.diff(head=args.head, variant=args.variant, compact=args.command == "changes", **page)
@@ -296,7 +299,7 @@ def run(args, config, store, catalog):
                 raise HistoryQueryError("invalid_query", "Pagination requires a diff without a subject")
             return compare_with_pixels(history, args.subject, args.head, mode="previous", variant=args.variant)
         if not args.subject:
-            if args.base is None or args.head_observation or args.crop:
+            if args.base is None or args.head_observation or args.crop is not None:
                 raise HistoryQueryError("invalid_query", "A branch change list requires --base and --head")
             return reader.changes(head=args.head, base=args.base, flow=args.flow, variant=args.variant, **page)
         if args.head is None:
@@ -336,18 +339,26 @@ def run(args, config, store, catalog):
         return history.observation(args.observation_id)
     if args.command == "observe":
         mark = Mark(subject=args.subject, file=str(args.file) if args.file else None, capture=args.capture,
-                    at_ms=args.at_ms, end_ms=args.end_ms, region=args.region, variant=args.variant,
+                    at_ms=args.at_ms, end_ms=args.end_ms, region=args.region, variant=args.variant or {},
                     run=args.run, setup=args.setup, event=args.event, occurrence=args.occurrence)
-        return history.apply(Submission(revision=args.rev, submission=args.submission, observations=[mark]), Path.cwd())
+        base = args.file.resolve().parent if args.file else Path.cwd()
+        if args.file:
+            mark = mark.model_copy(update={"file": str(args.file.resolve())})
+        return history.apply(Submission(revision=args.rev, submission=args.submission, observations=[mark]), base)
     if args.action == "apply":
         data = json.loads(args.file.read_text(encoding="utf-8"))
         if args.producer_checkout:
             checkout = args.producer_checkout.resolve()
             build, branch = git_build(checkout, store.base_dir)
-            data.setdefault("build", {}).update(build)
+            if data.get("build") is None:
+                data["build"] = {}
+            data["build"].update(build)
             commit = build["commit"]
             dirty = build["dirty_digest"]
-            data.setdefault("revision", f"{commit}-dirty-{dirty}" if dirty else commit)
+            revision = f"{commit}-dirty-{dirty}" if dirty else commit
+            if data.get("revision", revision) != revision:
+                raise ValueError("Declared revision differs from the measured producer checkout")
+            data["revision"] = revision
             data.setdefault("parents", [commit] if dirty else build["parents"])
             data.setdefault("branch", branch)
             submission = Submission.model_validate(data)

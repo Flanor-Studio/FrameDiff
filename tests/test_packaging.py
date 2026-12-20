@@ -1,10 +1,12 @@
 """Tests verifying release packaging metadata, assets, and documentation."""
 
 from pathlib import Path
+import re
 import framediff
 import pytest
 
 from framediff.cli import create_parser
+from framediff.contracts import Artifact
 
 
 def test_version_metadata(capsys):
@@ -12,6 +14,9 @@ def test_version_metadata(capsys):
         create_parser().parse_args(["--version"])
     assert exit.value.code == 0
     assert capsys.readouterr().out == f"framediff {framediff.__version__}\n"
+    project = (Path(__file__).resolve().parents[1] / "pyproject.toml").read_text()
+    version = re.search(r'^version = "([^"]+)"$', project, flags=re.MULTILINE)[1]
+    assert version == framediff.__version__ == Artifact(id="test", kind="image", path="test.png").tool_version
 
 
 def test_license_and_notices_exist():
@@ -49,3 +54,5 @@ def test_ui_dist_assets_packaged():
     js_files = list(assets_dir.glob("*.js"))
     assert len(css_files) > 0, "Pre-compiled CSS asset must exist"
     assert len(js_files) > 0, "Pre-compiled JS asset must exist"
+    urls = re.findall(r'"(/assets/[^"]+)"', index_html.read_text())
+    assert {ui_dist / url.lstrip("/") for url in urls} == {*css_files, *js_files}

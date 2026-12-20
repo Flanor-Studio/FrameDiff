@@ -53,3 +53,20 @@ def test_adapter_inspect(mock_project: Path):
     res_unsupp = client.inspect("unsupported_shader_debug")
     assert res_unsupp.ok is False
     assert res_unsupp.supported is False
+
+
+def test_adapter_timeout_terminates_child_process(tmp_path):
+    import os
+    import sys
+    import time
+
+    if os.name != "posix":
+        return
+    child = "import time; from pathlib import Path; Path('started').touch(); time.sleep(1); Path('orphan').touch()"
+    script = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(10)"
+    cfg = ProjectConfig(adapter_command=[sys.executable, "-c", script])
+    response = AdapterClient(cfg, tmp_path).capabilities(timeout=0.4)
+    assert not response.ok and "timed out" in response.error
+    assert (tmp_path / "started").exists()
+    time.sleep(1)
+    assert not (tmp_path / "orphan").exists()

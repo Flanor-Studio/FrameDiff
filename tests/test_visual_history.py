@@ -59,7 +59,7 @@ def test_correction_and_still_media(tmp_path):
     project = receipt["project"]
     original = command(tmp_path, "history", "show", "game", "--rev", "release-1")["observation"]
 
-    with TestClient(create_app(tmp_path)) as client:
+    with TestClient(create_app(tmp_path), base_url="http://localhost") as client:
         path = f"/api/v1/history/observations/{original['id']}/media"
         response = client.get(path, params={"project": project, "frame": 0})
         assert response.status_code == 200

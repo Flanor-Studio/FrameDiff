@@ -7,15 +7,27 @@ import tempfile
 
 from .history_media import publish_file
 
+LATEST_SCHEMA_VERSION = 9
+
+
+def reject_newer_schema(version) -> None:
+    if version is not None and version > LATEST_SCHEMA_VERSION:
+        raise RuntimeError(
+            f"catalog.db uses schema v{version}, newer than this FrameDiff supports "
+            f"(v{LATEST_SCHEMA_VERSION}). Upgrade FrameDiff instead of opening it with an older version."
+        )
+
 
 def backup_before_history(path: Path) -> None:
     if not path.is_file() or not path.stat().st_size:
         return
-    with closing(sqlite3.connect(path)) as source:
+    with closing(sqlite3.connect(path, timeout=30)) as source:
         source.execute("BEGIN")
         if source.execute("SELECT 1 FROM sqlite_master WHERE name='vh_records'").fetchone():
             version = source.execute("SELECT MAX(version) FROM schema_version").fetchone()[0]
-            if version >= 8:
+            reject_newer_schema(version)
+            version = version or 1  # same default Catalog._migrate_db uses for an empty schema_version
+            if version >= LATEST_SCHEMA_VERSION:
                 return
             suffix = f".pre-v{version + 1}"
         else:
@@ -81,6 +93,12 @@ def migrate_branch_reviews(conn: sqlite3.Connection) -> None:
     conn.execute("INSERT INTO schema_version(version) VALUES (5)")
 
 
+_SUBJECT_SEARCH = (
+    "vh_subjects", "vh_subject_search", "project UNINDEXED, revision UNINDEXED, subject UNINDEXED, words",
+    "project,rev,id,key||' '||coalesce(json_extract(data,'$.label'),'')||' '||coalesce(json_extract(data,'$.aliases'),'')",
+)
+
+
 def migrate_history_queries(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE TABLE vh_record_edges (
         child TEXT NOT NULL,parent TEXT NOT NULL,PRIMARY KEY(child,parent))""")
@@ -91,6 +109,9 @@ def migrate_history_queries(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE TABLE vh_record_tips (project TEXT NOT NULL,id TEXT NOT NULL,PRIMARY KEY(project,id))")
     conn.execute("""INSERT INTO vh_record_tips SELECT project,id FROM vh_records
         WHERE NOT EXISTS (SELECT 1 FROM vh_record_edges WHERE parent=id)""")
+    # v5 never indexed record parents, so lag() above is only a linear guess that flattens
+    # imported/divergent/merge records. VisualHistory replays the journal for the real DAG.
+    conn.execute("CREATE TABLE vh_pending_dag_rebuild (reason TEXT)")
     conn.execute("""CREATE TRIGGER vh_record_tip_insert AFTER INSERT ON vh_records BEGIN
         DELETE FROM vh_record_tips WHERE project=new.project AND id IN (
             SELECT parent FROM vh_record_edges WHERE child=new.id);
@@ -103,25 +124,28 @@ def migrate_history_queries(conn: sqlite3.Connection) -> None:
     conn.execute("CREATE INDEX vh_assignments_by_subject ON vh_assignments(project,rev,subject,observation)")
     conn.execute("CREATE INDEX vh_links_by_endpoint ON vh_links(project,rev,endpoint)")
     for table, index, columns, select in (
-        ("vh_subjects", "vh_subject_search", "project UNINDEXED, revision UNINDEXED, subject UNINDEXED, words",
-         "project,rev,id,key||' '||json_extract(data,'$.label')||' '||json_extract(data,'$.aliases')"),
+        _SUBJECT_SEARCH,
         ("vh_branch_reviews", "vh_branch_note_search", "project UNINDEXED, review_id UNINDEXED, words",
          "project,id,json_extract(data,'$.reason')"),
         ("vh_decisions", "vh_note_search", "review_id UNINDEXED, words", "id,json_extract(data,'$.reason')"),
     ):
-        conn.execute(f"CREATE VIRTUAL TABLE {index} USING fts5({columns})")
-        names = ", ".join(column.split()[0] for column in columns.split(","))
-        conn.execute(f"INSERT INTO {index}(rowid,{names}) SELECT rowid,{select} FROM {table}")
-        new_row = {
-            "vh_subjects": "new.project AS project,new.rev AS rev,new.id AS id,new.key AS key,new.data AS data",
-            "vh_branch_reviews": "new.project AS project,new.id AS id,new.data AS data",
-            "vh_decisions": "new.id AS id,new.data AS data",
-        }[table]
-        remove = f"DELETE FROM {index} WHERE rowid=old.rowid;"
-        insert = f"INSERT INTO {index}(rowid,{names}) SELECT new.rowid,{select} FROM (SELECT {new_row});"
-        for operation, body in (("INSERT", insert), ("DELETE", remove), ("UPDATE", remove + insert)):
-            conn.execute(f"CREATE TRIGGER {index}_{operation.lower()} AFTER {operation} ON {table} BEGIN {body} END")
+        _create_search_index(conn, table, index, columns, select)
     conn.execute("INSERT INTO schema_version(version) VALUES (6)")
+
+
+def _create_search_index(conn, table, index, columns, select):
+    conn.execute(f"CREATE VIRTUAL TABLE {index} USING fts5({columns})")
+    names = ", ".join(column.split()[0] for column in columns.split(","))
+    conn.execute(f"INSERT INTO {index}(rowid,{names}) SELECT rowid,{select} FROM {table}")
+    new_row = {
+        "vh_subjects": "new.project AS project,new.rev AS rev,new.id AS id,new.key AS key,new.data AS data",
+        "vh_branch_reviews": "new.project AS project,new.id AS id,new.data AS data",
+        "vh_decisions": "new.id AS id,new.data AS data",
+    }[table]
+    remove = f"DELETE FROM {index} WHERE rowid=old.rowid;"
+    insert = f"INSERT INTO {index}(rowid,{names}) SELECT new.rowid,{select} FROM (SELECT {new_row});"
+    for operation, body in (("INSERT", insert), ("DELETE", remove), ("UPDATE", remove + insert)):
+        conn.execute(f"CREATE TRIGGER {index}_{operation.lower()} AFTER {operation} ON {table} BEGIN {body} END")
 
 
 def migrate_history_event_index(conn: sqlite3.Connection) -> None:
@@ -136,3 +160,12 @@ def migrate_history_annotations(conn: sqlite3.Connection) -> None:
     conn.execute("""CREATE INDEX IF NOT EXISTS vh_annotations_by_recurrence
         ON vh_annotations(project,json_extract(data,'$.fingerprint'))""")
     conn.execute("INSERT INTO schema_version(version) VALUES (8)")
+
+
+def migrate_subject_search(conn, *, rebuild):
+    if rebuild:
+        for operation in ("insert", "update", "delete"):
+            conn.execute(f"DROP TRIGGER vh_subject_search_{operation}")
+        conn.execute("DROP TABLE vh_subject_search")
+        _create_search_index(conn, *_SUBJECT_SEARCH)
+    conn.execute("INSERT INTO schema_version(version) VALUES (9)")

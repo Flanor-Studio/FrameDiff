@@ -299,3 +299,70 @@ def test_catalog_migrations_from_v1_db(tmp_path: Path):
     assert fetched is not None
     assert fetched.derivation_version == 1
     assert fetched.legacy is False
+
+
+def test_catalog_connections_close_and_rollback(tmp_path):
+    import sqlite3
+    import pytest
+
+    catalog = Catalog(tmp_path / "catalog.db")
+    with catalog._get_connection() as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
+        assert conn.execute("PRAGMA busy_timeout").fetchone()[0] == 30000
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        conn.execute("SELECT 1")
+    with pytest.raises(ValueError):
+        with catalog._get_connection() as failed:
+            failed.execute("INSERT INTO schema_version VALUES (999)")
+            raise ValueError("abort")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        failed.execute("SELECT 1")
+    with catalog._get_connection() as conn:
+        assert not conn.execute("SELECT 1 FROM schema_version WHERE version=999").fetchone()
+
+def test_concurrent_process_startup_migration_and_review_writes(tmp_path):
+    import subprocess
+    import sys
+
+    (tmp_path / "observer.json").write_text('{"project_id":"shared","custom":true}')
+    script = """
+import sys
+from pathlib import Path
+from framediff.catalog import Catalog
+from framediff.history_guard import publication_lease
+from framediff.store import migrate_legacy_config
+
+root = Path(sys.argv[1])
+migrate_legacy_config(root)
+catalog = Catalog(root / "catalog.db")
+lease = root / "history"
+with publication_lease(lease, exclusive=True):
+    with publication_lease(lease / ".." / "history"):
+        catalog.save_review("shared", "capture", "capture", sys.argv[2], "accepted")
+"""
+    workers = [subprocess.Popen([sys.executable, "-c", script, str(tmp_path), str(i)], stderr=subprocess.PIPE)
+               for i in range(6)]
+    try:
+        for worker in workers:
+            _, stderr = worker.communicate(timeout=20)
+            assert worker.returncode == 0, stderr.decode()
+    finally:
+        for worker in workers:
+            if worker.poll() is None:
+                worker.kill()
+                worker.wait()
+    catalog = Catalog(tmp_path / "catalog.db")
+    assert len(catalog.get_review("shared").revisions) == len(workers)
+    assert '"custom": true' in (tmp_path / "framediff.json").read_text()
+    assert not (tmp_path / "observer.json").exists()
+
+
+def test_immutable_bundle_does_not_chmod_symlink_target(tmp_path):
+    outside = tmp_path / "outside.txt"
+    outside.write_text("unchanged")
+    mode = outside.stat().st_mode
+    bundle = tmp_path / "bundle"
+    bundle.mkdir()
+    (bundle / "runtime.json").symlink_to(outside)
+    ArtifactStore(tmp_path / "store").make_capture_immutable(bundle)
+    assert outside.stat().st_mode == mode

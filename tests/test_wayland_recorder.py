@@ -50,7 +50,7 @@ def test_cancel_during_picker_closes_the_outstanding_request():
         wayland_helper.portal_request(bus, glib, lambda options: "/picker", commands=commands)
     bus.get_object.assert_called_once_with(wayland_helper.DEST, "/picker")
     bus.get_object.return_value.Close.assert_called_once_with(dbus_interface="org.freedesktop.portal.Request")
-    assert bus.add_signal_receiver.return_value.remove.call_count == 2
+    assert bus.add_signal_receiver.return_value.remove.call_count == 1
 
 
 @pytest.mark.parametrize("result", [
@@ -87,7 +87,8 @@ def test_variable_rate_stream_preserves_native_still_and_interval(tmp_path, monk
     monkeypatch.setattr(recorder, "helper", synthetic_stream)
     receipt = recorder.record(record_args(), ProjectConfig(project_id="demo"), store, catalog)
     interval, still = (history.observation(key) for key in receipt["observations"])
-    assert (interval["at_ms"], interval["end_ms"]) == (125, 500)
+    assert (interval["at_ms"], interval["end_ms"]) == (125, 625)
+    assert interval["last_frame"] == 3
     assert interval["variant"]["viewport"] == [65, 51]
     assert interval["run"] == still["run"] == receipt["capture"]
     assert (still["media"]["width"], still["media"]["height"], still["media"]["mime"]) == (65, 51, "image/png")
@@ -189,3 +190,50 @@ def test_pipeline_commands_and_shutdown(action):
         assert not data["cancelled"]
         assert data["pts_ns"]
         assert [(m["subject"], m["still"]) for m in data["marks"]] == [("a", False), ("b", True)]
+
+
+def test_sigterm_cleans_wayland_helper_and_staging(tmp_path, monkeypatch):
+    import signal
+    import time
+
+    if os.name != "posix":
+        pytest.skip("POSIX process groups")
+    marker = tmp_path / "helper-started"
+    orphan = tmp_path / "orphan"
+    helper = tmp_path / "helper"
+    child = f"import time; from pathlib import Path; time.sleep(1); Path({str(orphan)!r}).touch()"
+    helper.write_text(f"#!{sys.executable}\nimport subprocess, sys, time\nfrom pathlib import Path\n"
+                      f"subprocess.Popen([sys.executable, '-c', {child!r}])\n"
+                      f"Path({str(marker)!r}).touch()\n"
+                      "time.sleep(60)\n")
+    helper.chmod(0o755)
+    monkeypatch.setenv("GOBS_DESKTOP_PYTHON", str(helper))
+    cmd = [sys.executable, "-m", "framediff.cli", "--project", str(tmp_path), "record", "--rev", "test"]
+    with subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+        try:
+            deadline = time.monotonic() + 5
+            while not marker.exists() and proc.poll() is None and time.monotonic() < deadline:
+                time.sleep(0.02)
+            assert marker.exists()
+            proc.send_signal(signal.SIGTERM)
+            proc.communicate(timeout=5)
+            assert proc.returncode == 128 + signal.SIGTERM
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+    assert not list((tmp_path / ".framediff" / "staging").iterdir())
+    time.sleep(1)
+    assert not orphan.exists()
+
+
+def test_portal_handles_early_response_to_a_different_request_path():
+    bus, glib = Mock(), Mock()
+    bus.get_unique_name.return_value = ":1.42"
+
+    def respond(_):
+        callback = bus.add_signal_receiver.call_args.args[0]
+        callback(0, {"streams": [1]}, request_path="/actual-picker")
+        return "/actual-picker"
+
+    assert wayland_helper.portal_request(bus, glib, respond) == {"streams": [1]}
+    glib.MainLoop.return_value.run.assert_not_called()

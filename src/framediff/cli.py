@@ -11,6 +11,8 @@ import logging
 import os
 from pathlib import Path
 import socket
+import signal
+import threading
 from subprocess import CalledProcessError
 import sys
 from typing import Any, Dict, List, Optional, Tuple
@@ -129,6 +131,9 @@ def handle_doctor(args: argparse.Namespace) -> None:
         data["recovered_operations"] = catalog.reconcile_interrupted_operations()
 
     ok = bool(ffmpeg_info.get("ffmpeg_available") and ffmpeg_info.get("ffprobe_available"))
+    if args.audit:
+        ok = ok and not (data["audit"]["invalid"] or data["audit"]["incomplete"] or
+                         adapter_status["configured"] and not adapter_status["supported"])
     resp = CommandResponse(ok=ok, data=data, warnings=warnings)
     print_response(resp, exit_code=0 if ok else 1)
 
@@ -327,6 +332,7 @@ def handle_inspect(args: argparse.Namespace) -> None:
             object_name=args.object,
             scope=scope,
             caller="cli",
+            catalog=catalog,
         )
         if "error" in res and not res.get("recorded", True):
             resp = CommandResponse(
@@ -440,8 +446,10 @@ def handle_ui(args: argparse.Namespace) -> None:
         port=port,
         log_level="warning",
         access_log=False,
+        timeout_graceful_shutdown=5,
     )
     server = uvicorn.Server(server_config)
+    app.state.stop_event_streams = lambda: server.should_exit
 
     try:
         server.run()
@@ -469,14 +477,16 @@ def handle_assets(args: argparse.Namespace) -> None:
 
         if adapter.has_adapter:
             ad_res = adapter.assets()
-            if ad_res.ok and ad_res.data:
+            if not ad_res.ok or not ad_res.supported:
+                print_response(CommandResponse(ok=False, error=ad_res.error or "Asset adapter failed"), exit_code=1)
+            if ad_res.data:
                 assets_list = ad_res.data.get("assets", [])
         else:
             # Fallback: scan asset_roots directly on filesystem
             for root_dir in config.asset_roots:
                 root_path = root / root_dir
                 if root_path.is_dir():
-                    for p in root_path.rglob("*"):
+                    for p in sorted(root_path.rglob("*")):
                         if p.is_file():
                             rel = p.relative_to(root)
                             assets_list.append({
@@ -562,11 +572,13 @@ def create_parser() -> argparse.ArgumentParser:
     # 6. approve
     p_approve = subparsers.add_parser("approve", help="Approve added/modified visuals as the branch baseline")
     p_approve.add_argument("subjects", nargs="*", help="Subject keys or IDs to approve")
-    p_approve.add_argument("--all", action="store_true", help="Approve all added, modified, and within-tolerance visuals")
-    p_approve.add_argument("--retire", metavar="SUBJECT", help="Retire a removed subject so it is tracked under Removed")
+    approve_mode = p_approve.add_mutually_exclusive_group()
+    approve_mode.add_argument("--all", action="store_true", help="Approve all added, modified, and within-tolerance visuals")
+    approve_mode.add_argument("--retire", metavar="SUBJECT", help="Retire a removed subject so it is tracked under Removed")
     p_approve.add_argument("--reason", default="Approved via FrameDiff", help="Approval or retirement reason")
     p_approve.add_argument("--reviewer", help="Reviewer name (defaults to local OS user)")
     p_approve.add_argument("--branch", help="Target branch for approval")
+    p_approve.add_argument("--variant", help="Select the observation variant as JSON")
     p_approve.add_argument("--head", help="Target revision (defaults to latest)")
     p_approve.add_argument("--json", action="store_true", help="Emit compact JSON response")
 
@@ -690,8 +702,17 @@ def main(argv: Optional[List[str]] = None) -> None:
     """Main CLI execution."""
     parser = create_parser()
     args = parser.parse_args(argv)
+    if args.command == "approve" and args.retire and (args.all or args.subjects):
+        parser.error("--retire cannot be combined with --all or subjects")
     setup_logging(args.verbose)
 
+    previous_sigterm = None
+    interruptible = (args.command in ("record", "capture", "assets", "replay", "inspect", "doctor", "snapshot")
+                     or args.command == "history" and args.action == "pack-import")
+    if interruptible and threading.current_thread() is threading.main_thread():
+        def terminate(signum, frame):
+            raise SystemExit(128 + signum)
+        previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
         if args.command == "init":
             from framediff.formatters import format_init
@@ -740,7 +761,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     branch=args.branch,
                     retire_missing=args.retire_missing,
                 )
-            if args.json:
+            if args.json or not sys.stdout.isatty():
                 print_response(CommandResponse(data=result))
             sys.stdout.write(format_snapshot(result) + "\n")
             sys.stdout.flush()
@@ -759,7 +780,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                 variant=args.variant,
                 branch=args.branch,
             )
-            if args.json:
+            if args.json or not sys.stdout.isatty():
                 print_response(CommandResponse(data=result))
             sys.stdout.write(format_status(result, show_unchanged=args.all) + "\n")
             sys.stdout.flush()
@@ -784,12 +805,13 @@ def main(argv: Optional[List[str]] = None) -> None:
                     history,
                     subjects=args.subjects,
                     approve_all=args.all,
+                    variant=args.variant,
                     head=args.head,
                     branch=args.branch,
                     reviewer=args.reviewer,
                     reason=args.reason,
                 )
-            if args.json:
+            if args.json or not sys.stdout.isatty():
                 print_response(CommandResponse(data=result))
             sys.stdout.write(format_approve(result) + "\n")
             sys.stdout.flush()
@@ -894,13 +916,17 @@ def main(argv: Optional[List[str]] = None) -> None:
             print_response(resp, exit_code=1)
     except Exception as e:
         logger.exception("Unexpected error during execution: %s", e)
-        human_error_cmd = args.command in ("snapshot", "status", "approve") and not getattr(args, "json", False)
+        human_error_cmd = (args.command in ("init", "snapshot", "status", "approve")
+                           and sys.stdout.isatty() and not args.json)
         if human_error_cmd:
             sys.stderr.write(f"Error: {e}\n")
             sys.stderr.flush()
             sys.exit(1)
         resp = CommandResponse(ok=False, error=str(e))
         print_response(resp, exit_code=1)
+    finally:
+        if previous_sigterm is not None:
+            signal.signal(signal.SIGTERM, previous_sigterm)
 
 
 if __name__ == "__main__":

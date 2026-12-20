@@ -306,11 +306,11 @@ def test_exact_recurrence_mute_excludes_new_values_and_preserves_gate(history, t
         image.putpixel((5, 6), color)
         image.save(tmp_path / name)
     absolute = str(tmp_path / "one.png")
-    candidate = publish(history, "b", parents=["a"], branch="main", observations=[
+    candidate = history.apply(Submission(revision="b", parents=["a"], branch="main", observations=[
         dict(subject="game", file=absolute, run="first"),
         dict(subject="game", file=absolute, run="repeat"),
         dict(subject="game", file=str(tmp_path / "two.png"), run="different"),
-    ])["observations"]
+    ]), tmp_path)["observations"]
     reader = HistoryClient.from_history(history)
     original = reader.review_items(branch="main")["items"]
     first = original[0]["fingerprint"]

@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from tempfile import NamedTemporaryFile
 import json
 import re
 
@@ -13,6 +12,7 @@ from framediff.adapters import AdapterClient
 from framediff.contracts import CaptureManifest
 from framediff.publication import publish_capture
 from framediff.service import extract_clip_service, extract_frame_service
+from framediff.store import _write_json_atomic
 
 REPLAY_LINK = "#/replay"
 ID_PATTERN = r"^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,95}$"
@@ -219,12 +219,5 @@ def capture_replay(root, config, store, catalog, target=None):
         "link": REPLAY_LINK, "views": captured, "journeys": runs,
     }
     # A failed route or interrupted write leaves the preceding playable replay intact.
-    with NamedTemporaryFile(mode="w", encoding="utf-8", dir=store.base_dir, delete=False) as output:
-        pending = Path(output.name)
-        try:
-            json.dump(replay, output, ensure_ascii=False)
-            output.close()
-            pending.replace(store.base_dir / "replay.json")
-        finally:
-            pending.unlink(missing_ok=True)
+    _write_json_atomic(store.base_dir / "replay.json", replay)
     return replay

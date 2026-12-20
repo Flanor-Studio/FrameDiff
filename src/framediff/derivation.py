@@ -12,6 +12,7 @@ from typing import Any, Callable
 from framediff import __version__
 from framediff.catalog import Catalog
 from framediff.contracts import Artifact, DERIVATION_VERSION, FrameSelection
+from framediff.history_guard import publication_lease
 from framediff.media import compute_file_hash, decode_frames
 from framediff.store import ArtifactStore
 
@@ -68,7 +69,7 @@ class DerivationJob:
     def publish(self, request: Derivation, rendered: dict[str, Any], **attributes: Any) -> Artifact:
         source = Path(rendered["path"])
         root = self.root(request)
-        with TemporaryDirectory(prefix=".publish-", dir=root) as name:
+        with publication_lease(self.store.base_dir / "history"), TemporaryDirectory(prefix=".publish-", dir=root) as name:
             stage = Path(name) / request.id
             stage.mkdir()
             filename = "media" + request.suffix
@@ -88,10 +89,10 @@ class DerivationJob:
             except OSError:
                 if not (root / request.id).is_dir():
                     raise
-        published = self.cached(request)
-        if published is None:
-            raise RuntimeError(f"Derivation {request.id} was not published")
-        return published
+            published = self.cached(request)
+            if published is None:
+                raise RuntimeError(f"Derivation {request.id} was not published")
+            return published
 
     def render(
         self, request: Derivation, render_file: Callable[[Path], dict[str, Any]], **attributes: Any
@@ -108,7 +109,7 @@ class DerivationJob:
         requests = [
             Derivation("frame", "image", ".png", capture_id, [selection.identity.model_dump(mode="json")], {
                 "frame": selection.model_dump(mode="json"), "requested_ms": selection.requested_ms,
-                "actual_ms": selection.actual_ms,
+                "actual_ms": selection.actual_ms, "pixel_format": "rgba",
             })
             for capture_id, _, selection in entries
         ]

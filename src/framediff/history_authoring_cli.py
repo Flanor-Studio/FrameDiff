@@ -1,6 +1,8 @@
 """Command-line registration for project-owned visual history authoring and CI."""
 
 import json
+import sqlite3
+import subprocess
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from urllib.parse import urlencode
@@ -58,46 +60,63 @@ def run(args, history):
     if args.action == "inbox":
         return inbox(history, args.rev, args.limit, args.offset)
     if args.action == "ci-evaluate":
-        previous = json.loads(args.report.read_text(encoding="utf-8"))
-        policy = Policy.model_validate(previous["policy"])
-        with history.catalog._get_connection() as conn:
-            rec = submission(history, conn, previous["record"])
-        if rec["project_id"] != previous["project"] or not rec["branch"]:
-            raise ValueError("Report does not address a branch submission in this project")
-        result = summarize(history, history.receipt(rec), rec, policy, rec.get("inbox", []), full=bool(args.report_dir))
+        try:
+            previous = json.loads(args.report.read_text(encoding="utf-8"))
+            if isinstance(previous, dict) and "ok" in previous:
+                previous = previous.get("data")
+            if (not isinstance(previous, dict) or not isinstance(previous.get("policy"), dict)
+                    or not isinstance(previous.get("record"), str) or not previous.get("record")
+                    or not isinstance(previous.get("project"), str)):
+                raise ValueError("A published CI report with its policy and record is required")
+            policy = Policy.model_validate(previous["policy"])
+            with history.catalog._get_connection() as conn:
+                rec = submission(history, conn, previous["record"])
+            if rec["project_id"] != previous["project"] or not rec["branch"]:
+                raise ValueError("Report does not address a branch submission in this project")
+            result = summarize(history, history.receipt(rec), rec, policy, rec.get("inbox", []), full=bool(args.report_dir))
+        except (ValueError, OSError, RuntimeError, sqlite3.Error, subprocess.SubprocessError) as exc:
+            return finish_report(args.report_dir, dict(schema_version=1, status="recording_failure", reason=str(exc), exit_code=2))
         if "out_of_scope" in previous:
             result["out_of_scope"] = previous["out_of_scope"]
         return finish_report(args.report_dir, result)
     root = find_project_root(Path(args.project_dir) if args.project_dir else None)
-    declaration = read_model(Declaration, args.declaration or root / "visual-history.json")
-    session = read_model(Session, args.manifest)
+    try:
+        declaration = read_model(Declaration, args.declaration or root / "visual-history.json")
+        session = read_model(Session, args.manifest)
+    except (ValueError, OSError) as exc:
+        if args.action != "ci":
+            raise
+        return finish_report(args.report_dir, dict(schema_version=1, status="recording_failure", reason=str(exc), exit_code=2))
     if args.action == "ci":
         excluded = None
-        if args.scope:
-            def key(item):
-                return item.subject, variant_key(item.variant)
+        try:
+            if args.scope:
+                def key(item):
+                    return item.subject, variant_key(item.variant)
 
-            scope = {key(Coverage.model_validate(item)) for item in json.loads(args.scope.read_text(encoding="utf-8"))}
-            required = declaration.policy.required
-            if not scope or not scope <= {key(item) for item in required}:
-                raise ValueError("Partial scope must name at least one declared coverage requirement")
-            excluded = [item.model_dump() for item in required if key(item) not in scope]
-            declaration.policy = declaration.policy.model_copy(update={
-                "required": [item for item in required if key(item) in scope]})
-        if args.shard:
-            from .history_shards import assemble
+                entries = json.loads(args.scope.read_text(encoding="utf-8"))
+                if not isinstance(entries, list):
+                    raise ValueError("Partial scope must be a list of coverage requirements")
+                scope = {key(Coverage.model_validate(item)) for item in entries}
+                required = declaration.policy.required
+                if not scope or not scope <= {key(item) for item in required}:
+                    raise ValueError("Partial scope must name at least one declared coverage requirement")
+                excluded = [item.model_dump() for item in required if key(item) not in scope]
+                declaration.policy = declaration.policy.model_copy(update={
+                    "required": [item for item in required if key(item) in scope]})
+            if args.shard:
+                from .history_shards import assemble
 
-            try:
                 session = assemble(session, args.shard)
-            except (ValueError, OSError) as exc:
-                return finish_report(args.report_dir, dict(status="recording_failure", reason=str(exc), exit_code=2))
+        except (ValueError, OSError) as exc:
+            return finish_report(args.report_dir, dict(schema_version=1, status="recording_failure", reason=str(exc), exit_code=2))
         result = ci(history, session, declaration, args.manifest.resolve().parent, args.producer_checkout,
                     full=bool(args.report_dir))
         if excluded is not None:
             result["out_of_scope"] = excluded
         return finish_report(args.report_dir, result)
     result = suggest(history, session, declaration, args.manifest.resolve().parent, args.producer_checkout)
-    args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    args.output.write_text(json.dumps(result, indent=2, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return dict(project=result["project"], revision=result["revision"], record=result["record"],
                 suggestions=sum("suggestion" in item for item in result["suggestions"]), output=str(args.output))
 
@@ -121,7 +140,7 @@ def finish_report(directory, result):
                       "See the JSON report for the full observation list and evaluated policy."])
     with TemporaryDirectory(dir=directory) as stage:
         for filename, body in (("review.md", "\n".join(lines) + "\n"),
-                               ("review.json", json.dumps(result, ensure_ascii=False, indent=2) + "\n")):
+                               ("review.json", json.dumps(result, ensure_ascii=False, indent=2, allow_nan=False) + "\n")):
             staged = Path(stage) / filename
             staged.write_text(body, encoding="utf-8")
             staged.replace(directory / filename)

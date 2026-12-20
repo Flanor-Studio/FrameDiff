@@ -102,8 +102,10 @@ class BranchView:
         for row in conn.execute("SELECT * FROM vh_review_scopes WHERE project=?", (project,)):
             scopes[row["sequence"]] = dict(rev=row["rev"], branch=row["branch"], parents=json.loads(row["parents"]),
                                            git_gap=not row["branch"] and "git_ancestor" in graph[row["rev"]])
-        head_scope = next(idx for idx, scope in scopes.items()
-                          if scope["rev"] == self.head and scope["branch"] == branch)
+        head_scope = next((idx for idx, scope in scopes.items()
+                           if scope["rev"] == self.head and scope["branch"] == branch), None)
+        if head_scope is None:
+            raise ValueError(f"Branch {branch!r} has no review scope at revision {self.head!r}")
         last = conn.execute("SELECT coalesce(max(sequence),0) FROM vh_records").fetchone()[0]
         paths = _reachable(scopes, [(head_scope, branch, last)])
         if self.revision != self.head:

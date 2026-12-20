@@ -10,8 +10,11 @@ from .history_query import permalink
 from .history_reader import effective_rows, find_subject, HistoryQueryError, revision_context
 
 
-def _revision(revisions, refs, selector):
-    revision = refs.get(selector, selector)
+def _revision(conn, project, revisions, selector):
+    refs = {row[0] for row in conn.execute("SELECT rev FROM vh_refs WHERE project=? AND name=?", (project, selector))}
+    if len(refs) > 1:
+        raise ValueError(f"Reference {selector!r} names multiple revisions")
+    revision = next(iter(refs), selector)
     if revision not in revisions:
         raise ValueError(f"Unknown revision or reference {selector!r}")
     return revision
@@ -67,7 +70,7 @@ def review_scope(obs):
     return _scope(obs), obs.get("event"), obs.get("occurrence")
 
 
-def _first_changes(conn, project, project_id, subject, revisions, head, baseline):
+def _first_changes(history, conn, project, project_id, subject, revisions, head, baseline):
     """Return earliest changed samples under DAG ancestry, preserving incomparable branch results."""
     base = baseline["revision"]
     lineage = ancestors(revisions, [head])
@@ -84,16 +87,8 @@ def _first_changes(conn, project, project_id, subject, revisions, head, baseline
                JOIN vh_observations o ON o.id=a.observation AND o.project=a.project AND o.rev=a.rev
                WHERE a.project=:project AND a.subject=:subject AND o.variant=:variant AND o.subject<>:subject
                ORDER BY position""", dict(project=project, variant=baseline["variant_key"], subject=subject))
-    samples = {}
-    for rev, data, _ in rows:
-        if rev not in lineage:
-            continue
-        existing = samples.get(rev)
-        if existing and existing["visual_digest"] != baseline["visual_digest"]:
-            continue
-        sample = json.loads(data)
-        if _scope(sample) == scope:
-            samples[rev] = sample
+    latest = {rev: json.loads(data) for rev, data, _ in rows if rev in lineage}
+    samples = {rev: sample for rev, sample in latest.items() if _scope(sample) == scope}
     # Only revisions on a path from the baseline to the candidate can establish the range.
     # Track each frontier once, even through long stretches without evidence.
     reachable = {base}
@@ -110,7 +105,7 @@ def _first_changes(conn, project, project_id, subject, revisions, head, baseline
             has_change.add(rev)
             continue
         sample = samples.get(rev)
-        if sample is None or sample["visual_digest"] == baseline["visual_digest"]:
+        if sample is None or history.media.same_visual(sample, baseline):
             continue
         gaps, predecessors = set(), set()
         pending = list(parents)
@@ -154,9 +149,8 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
         else:
             revisions = _revisions or {r: json.loads(data) for r, data in conn.execute(
                 "SELECT rev,data FROM vh_revisions WHERE project=?", (project,))}
-            refs = dict(conn.execute("SELECT name,rev FROM vh_refs WHERE project=?", (project,)))
-            head_rev = head if mode == "previous" else _revision(revisions, refs, head)
-            base_rev = _revision(revisions, refs, base) if mode in ("pair", "merge_base") else None
+            head_rev = head if mode == "previous" else _revision(conn, project, revisions, head)
+            base_rev = _revision(conn, project, revisions, base) if mode in ("pair", "merge_base") else None
             project_id = conn.execute("SELECT id FROM vh_projects WHERE project=?", (project,)).fetchone()[0]
         try:
             subject_id = find_subject(conn, project, head_rev, subject)["id"]
@@ -187,7 +181,12 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
         review_view = None
         if mode == "approved":
             from .history_review import BranchView
-            review_view = BranchView(conn, project, branch)
+            branch_tip = conn.execute("SELECT rev FROM vh_refs WHERE project=? AND name=? AND kind='branch'",
+                                      (project, branch)).fetchone()
+            if not branch_tip:
+                raise ValueError(f"Unknown review branch {branch!r}")
+            review_revision = head_rev if head_rev in ancestors(revisions, [branch_tip[0]]) else branch_tip[0]
+            review_view = BranchView(conn, project, branch, revision=review_revision)
         key = variant_key(variant) if variant is not None else None
         if pinned:
             if key is not None and key != pinned["variant_key"]:
@@ -228,7 +227,7 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
                                    (project, reference["reference"]["observation"])).fetchone()
                 if row:
                     obs = json.loads(row[0])
-                    obs["address"] = permalink(project_id, obs["revision"], obs["subject"], obs["id"])
+                    obs["address"] = permalink(project_id, obs["revision"], subject_id, obs["id"])
                     result["base"] = _endpoint(obs["revision"], [obs], {obs["revision"]: 0}, key)
         if variant is None and len(base_variants) == len(head_variants) == 1 and head_variants != base_variants:
             # Preserve each side's nearest variant, including gaps in exact coverage.
@@ -236,7 +235,7 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
         left, right = result["base"]["exact"], result["head"]["exact"]
         prior = left or result["base"]["nearest_ancestor"]
         if prior and mode != "previous":
-            changes = _first_changes(conn, project, project_id, subject_id, revisions, head_rev, prior)
+            changes = _first_changes(history, conn, project, project_id, subject_id, revisions, head_rev, prior)
             result["first_observed_changes"] = changes
             result["first_observed_change"] = changes[0] if len(changes) == 1 else None
         if left is None or right is None:
@@ -244,5 +243,5 @@ def compare_revisions(history, subject, head, *, base=None, mode="pair", variant
         elif _scope(left) != _scope(right):
             result.update(status="incompatible", reason="The evidence differs in viewport, variant, region or interval type.")
         else:
-            result["status"] = "unchanged" if left["visual_digest"] == right["visual_digest"] else "changed"
+            result["status"] = "unchanged" if history.media.same_visual(left, right) else "changed"
         return result

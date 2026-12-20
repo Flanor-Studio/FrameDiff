@@ -279,3 +279,17 @@ def test_interrupted_upgrade_rolls_back_and_preserves_first_backup(tmp_path, mon
         assert not conn.execute("SELECT 1 FROM sqlite_master WHERE name='vh_assignments'").fetchone()
     assert Catalog(db).get_review("review") == saved
     assert compute_file_hash(backup) == snapshot_hash
+
+
+def test_media_cannot_escape_submission_directory(tmp_path):
+    h = history(tmp_path / "store")
+    base = tmp_path / "submission"
+    base.mkdir()
+    outside = tmp_path / "outside.png"
+    shutil.copyfile(FIXTURE / "game.png", outside)
+    (base / "linked.png").symlink_to(outside)
+    for file in ("../outside.png", str(outside), "linked.png"):
+        with pytest.raises(ValueError, match="inside the submission directory"):
+            h.apply(Submission(revision="a", subjects=[dict(key="game", kind="screen")],
+                observations=[dict(subject="game", file=file)]), base)
+    assert not list(h.media.blobs.iterdir())

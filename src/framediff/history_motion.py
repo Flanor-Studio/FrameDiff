@@ -2,6 +2,7 @@
 
 from bisect import bisect_left
 import math
+import json
 import subprocess
 from statistics import median
 from urllib.parse import urlencode
@@ -32,8 +33,9 @@ def _anchor(history, obs, index, manifest, event, occurrence, manual, label):
         return dict(basis="manual", label=label, requested_ms=manual)
     if manifest:
         events = history.catalog.get_events(obs["capture"], event)
-        alignment, _ = resolve_selection(index, manifest, events, event_name=event, occurrence=occurrence)
+        alignment, frame = resolve_selection(index, manifest, events, event_name=event, occurrence=occurrence)
         result = alignment.model_dump(exclude_none=True)
+        result["frame"] = frame.model_dump()
         result["event_sim_time_ms"] = events[occurrence].sim_time_ms
         return result
     raise ValueError("This file observation has no recorded event clock. Supply two labeled manual anchors.")
@@ -94,6 +96,7 @@ def _measure(history, project_id, obs, region, event, occurrence, manual, label,
     index = build_frame_index(original, history.media.cache)
     record = obs["frame"]["identity"]
     if (index.video_sha256 != media["sha256"] or index.time_base != tuple(record["time_base"]) or
+            not 0 <= record["ordinal"] <= obs["last_frame"] < index.frame_count or
             index.frames[record["ordinal"]].pts != record["pts"]):
         raise ValueError("Original media no longer matches the recorded frame timeline")
     manifest = history.catalog.get_capture(obs["capture"]) if obs.get("capture") else None
@@ -103,10 +106,20 @@ def _measure(history, project_id, obs, region, event, occurrence, manual, label,
     times = [index.relative_ms_for_ordinal(i) for i in range(index.frame_count)]
     at = anchor["requested_ms"]
     anchor_frame = bisect_left(times, at)
-    start = min(record["ordinal"], max(0, anchor_frame - 1))
+    if anchor["basis"] == "simulation_frame_map":
+        anchor_frame = anchor["frame"]["identity"]["ordinal"]
+        at = times[anchor_frame]
+    start = max(0, anchor_frame - 1)
     last = obs["last_frame"]
     samples = _frame_samples(manifest, times)
     simulation_anchor = anchor.get("event_sim_time_ms")
+    if simulation_anchor is not None and anchor["basis"] == "simulation_frame_map":
+        while start > 0:
+            sample_time = samples.get(start, {}).get("sim_time_ms")
+            if not isinstance(sample_time, (float, int)) or sample_time < simulation_anchor:
+                break
+            start -= 1
+    start = min(record["ordinal"], start)
     simulation_times = [samples.get(i, {}).get("sim_time_ms") for i in range(start, last + 1)]
     mapped = anchor["basis"] == "simulation_frame_map"
     sim_clock = (mapped and simulation_anchor is not None and
@@ -135,7 +148,7 @@ def _measure(history, project_id, obs, region, event, occurrence, manual, label,
             gaps.append(dict(from_ms=a["video_ms"], to_ms=b["video_ms"], duration_ms=elapsed,
                              missing_sim_ticks=missing_ticks))
     tail = obs["end_ms"] - timeline[-1]["video_ms"]
-    if limit is not None and tail > limit + 1e-6:
+    if last < index.frame_count - 1 and limit is not None and tail > limit + 1e-6:
         gaps.append(dict(from_ms=timeline[-1]["video_ms"], to_ms=obs["end_ms"], duration_ms=tail,
                          missing_sim_ticks=None))
     before = [f for f in timeline if f["aligned_ms"] < 0]
@@ -175,7 +188,7 @@ def _measure(history, project_id, obs, region, event, occurrence, manual, label,
                 duration_ms=round(recovery - onset, 6) if recovery is not None else None)
 
 
-def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, before_anchor_ms=None,
+def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, before_occurrence=None, before_anchor_ms=None,
                    after_anchor_ms=None, manual_label=None, max_gap_ms=None, region=None, trajectory=False):
     """Compare observed motion in native pixels. Frame times and bounds use each run's own anchor."""
     before, after = history.observation(before_id), history.observation(after_id)
@@ -188,7 +201,7 @@ def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, be
             raise ValueError("A manual label requires two anchor timestamps")
         if event is None and before.get("event") == after.get("event"):
             event = before.get("event")
-        if not event or occurrence < 0:
+        if not event or occurrence < 0 or (before_occurrence is not None and before_occurrence < 0):
             raise ValueError("Choose the same named event and a nonnegative occurrence for both runs")
     if max_gap_ms is not None and (not math.isfinite(max_gap_ms) or max_gap_ms <= 0):
         raise ValueError("Maximum sampling gap must be positive and finite")
@@ -205,7 +218,9 @@ def compare_motion(history, before_id, after_id, *, event=None, occurrence=0, be
         project_id = conn.execute("SELECT id FROM vh_projects WHERE project=?", (history.project,)).fetchone()[0]
     for key, obs, native_region, stamp in zip(("before", "after"), (before, after), regions,
                                                (before_anchor_ms, after_anchor_ms)):
-        result[key] = _measure(history, project_id, obs, native_region, event, occurrence, stamp, manual_label, max_gap_ms)
+        result[key] = _measure(history, project_id, obs, native_region, event,
+                               before_occurrence if key == "before" and before_occurrence is not None else occurrence,
+                               stamp, manual_label, max_gap_ms)
         if trajectory and result[key]["baseline_ordinal"] is not None:
             side = result[key]
             baseline = next(f for f in side["frames"] if f["ordinal"] == side["baseline_ordinal"])
@@ -255,8 +270,14 @@ def first_slowdown(history, subject, base, head, event, threshold_ms, variant=No
             row = conn.execute("""SELECT o.id FROM vh_observations o LEFT JOIN vh_assignments a
                 ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
                 WHERE o.project=? AND o.rev=? AND coalesce(a.subject,o.subject)=? AND o.variant=?
-                AND json_extract(o.data,'$.end_ms') IS NOT NULL ORDER BY o.rowid DESC LIMIT 1""",
-                (history.project, rev, sid, baseline["variant_key"])).fetchone()
+                AND json_extract(o.data,'$.end_ms') IS NOT NULL
+                AND json_extract(o.data,'$.region') IS json_extract(?, '$')
+                AND (json_extract(o.data,'$.event') IS NULL OR json_extract(o.data,'$.event')=?)
+                AND (json_extract(o.data,'$.occurrence') IS NULL OR json_extract(o.data,'$.occurrence')=?)
+                ORDER BY json_extract(o.data,'$.event') IS NULL,
+                         json_extract(o.data,'$.occurrence') IS NULL, o.rowid DESC LIMIT 1""",
+                (history.project, rev, sid, baseline["variant_key"], json.dumps(baseline.get("region")),
+                 event, occurrence)).fetchone()
             samples.append((rev, row and row[0]))
     result = dict(subject=sid, status="no_slowdown_observed", threshold_ms=threshold_ms,
                   variant=baseline["variant"], baseline=origin, checked=0, gaps=[])
@@ -265,7 +286,11 @@ def first_slowdown(history, subject, base, head, event, threshold_ms, variant=No
         if not obs:
             result["gaps"].append(dict(revision=rev, reason="missing_interval"))
             continue
-        motion = compare_motion(history, baseline["id"], obs, event=event, occurrence=occurrence)
+        try:
+            motion = compare_motion(history, baseline["id"], obs, event=event, occurrence=occurrence)
+        except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            result["gaps"].append(dict(revision=rev, reason=str(exc)))
+            continue
         if motion["status"] != "observed":
             result["gaps"].append(dict(revision=rev, reason=motion["reason"]))
             continue

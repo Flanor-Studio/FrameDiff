@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from contextlib import closing
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -86,7 +86,7 @@ def resolve_working_revision(
 
     root = Path(root).resolve()
 
-    with closing(catalog._get_connection()) as conn:
+    with catalog._get_connection() as conn:
         revisions = {
             r[0]: json.loads(r[1])
             for r in conn.execute("SELECT rev, data FROM vh_revisions WHERE project=?", (project_id,))
@@ -230,16 +230,16 @@ def _discover_media_files(target: Path) -> List[tuple[Path, Path]]:
         raise ValueError(f"Snapshot path does not exist: {target}")
 
     found: List[tuple[Path, Path]] = []
-    for path in sorted(target.rglob("*")):
-        if not path.is_file() or path.is_symlink():
-            continue
-        rel = path.relative_to(target)
-        # Skip hidden files or hidden directories
-        if any(part.startswith(".") for part in rel.parts):
-            continue
-        if path.suffix.lower() in SUPPORTED_EXTENSIONS:
-            found.append((path, rel))
-    return found
+    for directory, dirs, names in os.walk(target):
+        dirs[:] = [name for name in dirs if not name.startswith(".") and name != "node_modules"]
+        for name in names:
+            if name.startswith(".") or Path(name).suffix.lower() not in SUPPORTED_EXTENSIONS:
+                continue
+            path = Path(directory) / name
+            if not path.is_symlink() and path.is_file():
+                found.append((path, path.relative_to(target)))
+    return sorted(found)
+
 
 
 def publish_snapshot_items(
@@ -270,7 +270,7 @@ def publish_snapshot_items(
 
     parent_subjects: Dict[str, Dict[str, Any]] = {}
     if rev_info["parent_rev"]:
-        with closing(catalog._get_connection()) as conn:
+        with catalog._get_connection() as conn:
             parent_subjects = subjects_at(conn, config.project_id, rev_info["parent_rev"])
 
     by_key = {s["key"]: s for s in parent_subjects.values()}
@@ -400,7 +400,9 @@ def publish_snapshot_items(
         def ancestors_fn(indexed):
             return git_ancestors(checkout, build, submission, indexed)
 
-    receipt = history.apply(submission, root, git_ancestors=ancestors_fn)
+    media_paths = [Path(mark.file).parent for mark in marks if mark.file]
+    base = Path(os.path.commonpath(media_paths)) if media_paths else root
+    receipt = history.apply(submission, base, git_ancestors=ancestors_fn)
     status_data = compute_status(history, head=rev_info["revision"], branch=rev_info["branch"])
     return {
         "revision": rev_info["revision"],

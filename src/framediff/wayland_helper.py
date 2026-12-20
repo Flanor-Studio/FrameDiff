@@ -9,6 +9,7 @@ import os
 from pathlib import Path
 import shutil
 import sys
+from threading import Lock
 import uuid
 
 if __package__:
@@ -77,10 +78,17 @@ def portal_request(bus, GLib, method, *args, session=None, commands=None, **opti
     response = error = None
     cancelled = False
 
-    def done(code, results):
+    actual = None
+    early = {}
+
+    def done(code, results, request_path=path):
         nonlocal response
-        response = int(code), results
-        loop.quit()
+        if actual is None:
+            if len(early) < 16 or request_path == path:
+                early[request_path] = int(code), results
+        elif request_path == actual:
+            response = int(code), results
+            loop.quit()
 
     def fail(message):
         nonlocal error
@@ -97,28 +105,35 @@ def portal_request(bus, GLib, method, *args, session=None, commands=None, **opti
             print("Waiting for portal selection and the first frame", file=sys.stderr, flush=True)
         return True
 
-    def subscribe(path):
-        return bus.add_signal_receiver(done, "Response", "org.freedesktop.portal.Request", bus_name=DEST, path=path)
-
     with ExitStack() as signals:
-        signals.callback(subscribe(path).remove)
+        signal = bus.add_signal_receiver(done, "Response", "org.freedesktop.portal.Request",
+                                         bus_name=DEST, path_keyword="request_path")
+        signals.callback(signal.remove)
         if session:
             signal = bus.add_signal_receiver(lambda *args: fail("Portal session closed during selection"),
                                              "Closed", SESSION, bus_name=DEST, path=session)
             signals.callback(signal.remove)
         actual = method(*args, dict(handle_token=token, **options))
-        if actual != path:
-            signals.callback(subscribe(actual).remove)
+        response = early.get(actual)
         if commands:
             signals.enter_context(commands.watch(GLib, select_command, fail))
         if response is None and error is None and not cancelled:
+            timeout = GLib.timeout_add_seconds(120, fail, "Timed out waiting for portal selection")
+            signals.callback(remove_source, GLib, timeout)
             loop.run()
+        if response is None:
+            try:
+                bus.get_object(DEST, actual).Close(dbus_interface="org.freedesktop.portal.Request")
+            except Exception as exc:
+                from dbus import DBusException
+                if not isinstance(exc, DBusException):
+                    raise
         if cancelled:
-            # Explicitly dismiss an outstanding picker when its controller exits.
-            bus.get_object(DEST, actual).Close(dbus_interface="org.freedesktop.portal.Request")
             raise SelectionCancelled()
     if error:
         raise ValueError(error)
+    if response is None:
+        raise ValueError("Portal closed without a selection response")
     code, results = response
     if code == 1:
         raise SelectionCancelled()
@@ -130,6 +145,7 @@ def portal_request(bus, GLib, method, *args, session=None, commands=None, **opti
 def record_pipeline(pipeline, bus, session, Gst, GLib, commands, still=False):
     """Collect measured buffer times and map commands to the latest received frame."""
     loop, times, marks = GLib.MainLoop(), [], Marks()
+    times_lock = Lock()
     dimensions = None
     stopping = cancelled = False
     error = None
@@ -144,7 +160,8 @@ def record_pipeline(pipeline, bus, session, Gst, GLib, commands, still=False):
                 GLib.idle_add(fail, f"Selected target resized from {dimensions} to {size}. Restart capture.")
                 return Gst.PadProbeReturn.DROP
             dimensions = size
-        times.append(int(info.get_buffer().pts))
+        with times_lock:
+            times.append(int(info.get_buffer().pts))
         return Gst.PadProbeReturn.OK
 
     def fail(message):
@@ -152,23 +169,27 @@ def record_pipeline(pipeline, bus, session, Gst, GLib, commands, still=False):
         error = message
         loop.quit()
 
+    def frame_count():
+        with times_lock:
+            return len(times)
+
     def bus_event(bus, message):
         if message.type == Gst.MessageType.ERROR:
             fail(message.parse_error()[0].message)
         elif message.type == Gst.MessageType.EOS:
-            if stopping or (still and times):
+            if stopping or (still and frame_count()):
                 loop.quit()
             else:
                 fail("Selected stream closed before stop")
 
     def first_frame_deadline():
-        if not times:
+        if not frame_count():
             fail("Selected PipeWire stream produced no frames in 15 seconds")
         return False
 
     def handle(line):
         nonlocal stopping, cancelled
-        action = marks.command(line, len(times))
+        action = marks.command(line, frame_count())
         if action == "cancel":
             cancelled = True
             loop.quit()
@@ -258,7 +279,7 @@ def run(directory=None, target=None, still=False):
                             "! pngenc name=encoder ! filesink name=output")
             else:
                 elements = ("pipewiresrc name=source ! queue ! videoconvert ! video/x-raw,format=I420 "
-                            "! vp8enc name=encoder deadline=1 ! webmmux ! filesink name=output")
+                            "! vp8enc name=encoder deadline=1 target-bitrate=12000000 ! webmmux ! filesink name=output")
             pipeline = Gst.parse_launch(elements)
             src = pipeline.get_by_name("source")
             src.set_property("fd", fd)

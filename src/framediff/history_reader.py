@@ -1,7 +1,8 @@
 """Bounded, read-only visual history queries for Python, CLI and HTTP."""
 
 import base64
-from contextlib import closing, contextmanager
+import math
+from contextlib import contextmanager
 import json
 from pathlib import Path
 import re
@@ -33,8 +34,13 @@ def normalize_variant(variant):
             variant = json.loads(variant)
         except ValueError as exc:
             raise HistoryQueryError("invalid_variant", "Variant must be an exact JSON object") from exc
-    if variant is not None and not isinstance(variant, dict):
-        raise HistoryQueryError("invalid_variant", "Variant must be an exact JSON object")
+    if variant is not None:
+        if not isinstance(variant, dict):
+            raise HistoryQueryError("invalid_variant", "Variant must be an exact JSON object")
+        try:
+            packed(variant)
+        except (ValueError, TypeError) as exc:
+            raise HistoryQueryError("invalid_variant", "Variant must contain valid JSON values") from exc
     return variant
 
 
@@ -115,6 +121,7 @@ class Page:
         if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= MAX_ITEMS:
             raise HistoryQueryError("limit_exceeded", f"Item limit must be between 1 and {MAX_ITEMS}")
         generation = conn.execute("SELECT max(sequence) FROM vh_records WHERE project=?", (project,)).fetchone()[0]
+        query_kind = scope[0]
         self.scope = digest([project, scope, generation])
         self.limit, self.after = limit, None
         if cursor is not None:
@@ -128,6 +135,19 @@ class Page:
                 raise HistoryQueryError("invalid_cursor", "Invalid history cursor") from exc
             if scope != self.scope:
                 raise HistoryQueryError("stale_cursor", "The query or project has changed. Start a new page.")
+            match query_kind:
+                case "subjects":
+                    valid_position = ((type(after[0]) is int and abs(after[0]) <= 2**53
+                                       or type(after[0]) is float and math.isfinite(after[0]))
+                                      and isinstance(after[1], str))
+                case "history":
+                    valid_position = all(type(value) is int and -2**63 <= value < 2**63 for value in after)
+                case "review-items":
+                    valid_position = type(after[0]) is int and 0 <= after[0] < 2**63 and after[1] == ""
+                case _:
+                    valid_position = all(isinstance(value, str) for value in after)
+            if not valid_position:
+                raise HistoryQueryError("invalid_cursor", "Invalid history cursor position")
             self.after = after
 
     def pack(self, rows):
@@ -187,7 +207,7 @@ class HistoryClient:
 
     @contextmanager
     def _read(self, rev=None):
-        with closing(self._history.catalog._get_connection()) as conn:
+        with self._history.catalog._get_connection() as conn:
             conn.execute("BEGIN")
             yield conn, revision_context(self._history, conn, rev)
 
@@ -276,8 +296,6 @@ class HistoryClient:
             item = find_subject(conn, project, revision, subject)
             sid = item["id"]
             page = Page(conn, project, ["history", revision, sid, variant, event], limit, cursor)
-            if page.after and any(type(value) is not int for value in page.after):
-                raise HistoryQueryError("invalid_cursor", "Invalid history cursor positions")
             lineage = ancestors(revisions, [revision])
             entries = []
             for row in effective_rows(conn, project, revision, sid, lineage, variant, page.after, limit + 1, event):
@@ -331,8 +349,6 @@ class HistoryClient:
         project = self._history.project
         with self._read(head) as (conn, (pid, revision, revisions, _)):
             page = Page(conn, project, ["diff", revision, key], limit, cursor)
-            if page.after and any(not isinstance(value, str) for value in page.after):
-                raise HistoryQueryError("invalid_cursor", "Invalid diff cursor positions")
             candidates = conn.execute("""SELECT s.id,o.variant,json_extract(s.data,'$.label') AS label
                 FROM vh_observations o LEFT JOIN vh_assignments a
                     ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
@@ -392,15 +408,13 @@ class HistoryClient:
                     raise HistoryQueryError("invalid_review_scope", "Publication belongs to another branch or revision")
                 observation_ids = packed([item["id"] for item in published["observations"]])
             page = Page(conn, project, ["review-items", branch, revision, key, text, record, observation], limit, cursor)
-            if page.after and (type(page.after[0]) is not int or page.after[1] != ""):
-                raise HistoryQueryError("invalid_cursor", "Invalid review cursor position")
             rows = conn.execute("""SELECT o.rowid AS position,o.data,s.id,s.key,
                     json_extract(s.data,'$.label') AS label, json_extract(s.data,'$.flow') AS flow
                 FROM vh_observations o LEFT JOIN vh_assignments a
                     ON a.project=o.project AND a.rev=o.rev AND a.observation=o.id
                 JOIN vh_subjects s ON s.project=o.project AND s.rev=o.rev AND s.id=coalesce(a.subject,o.subject)
                 WHERE o.project=? AND o.rev=? AND (? IS NULL OR o.variant=?)
-                    AND (? IS NULL OR instr(lower(s.key || ' ' || json_extract(s.data,'$.label')),lower(?))>0)
+                    AND (? IS NULL OR instr(lower(s.key || ' ' || coalesce(json_extract(s.data,'$.label'),'')),lower(?))>0)
                     AND (? IS NULL OR o.id IN (SELECT value FROM json_each(?)))
                     AND (? IS NULL OR o.id=?)
                     AND o.rowid>?
@@ -426,7 +440,7 @@ class HistoryClient:
                     if review_scope(obs) != review_scope(baseline):
                         raw = "incompatible"
                     else:
-                        raw = "unchanged" if obs["visual_digest"] == baseline["visual_digest"] else "changed"
+                        raw = "unchanged" if self._history.media.same_visual(obs, baseline) else "changed"
                 state = observation_review(view, subject, obs, reference)
                 fingerprint = recurrence(conn, project, revision, subject, baseline, obs) if raw == "changed" else None
                 items.append(([row["position"], ""], dict(

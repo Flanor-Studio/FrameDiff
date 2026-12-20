@@ -39,6 +39,7 @@ def _tree(files, base, directory):
 
 
 def _artifact_files(conn, base):
+    base = base.resolve()
     paths = {}
     for identifier, filename, sha in conn.execute("SELECT id,path,content_hash FROM artifacts"):
         path = Path(filename)
@@ -48,14 +49,17 @@ def _artifact_files(conn, base):
             raise ValueError(f"Missing or external catalog artifact {identifier!r}: {path}")
         if sha and compute_file_hash(path) != sha:
             raise ValueError(f"Catalog artifact checksum mismatch for {identifier!r}")
-        paths[identifier] = path.relative_to(base).as_posix()
+        paths[identifier] = path.resolve().relative_to(base).as_posix()
     return paths
 
 
 def backup_project(history, project_root, output, config_files=()):
     project_root, base = Path(project_root).resolve(), history.store.base_dir
-    with tempfile.TemporaryDirectory(dir=history.store.staging_dir) as tmp, history.catalog.capture_index_rebuild() as conn:
+    with publication_lease(history.media.root, exclusive=True), tempfile.TemporaryDirectory(dir=history.store.staging_dir) as tmp, history.catalog.capture_index_rebuild() as conn:
         history._recover(conn)
+        conn.commit()
+        # Copy the same committed snapshot used to collect the archive inventory.
+        conn.execute("BEGIN")
         captures = audit_captures(history.store, history.catalog)
         if captures["invalid"]:
             raise ValueError(f"Cannot back up store with invalid captures: {captures['invalid']}")
@@ -79,13 +83,12 @@ def backup_project(history, project_root, output, config_files=()):
         artifact_paths = _artifact_files(conn, base)
         for name in artifact_paths.values():
             files["store/" + name] = base / name
-        # A second, read-only transaction observes committed database-only reviews
-        # while this writer reservation prevents new publications during the copy.
         snapshot = Path(tmp) / "catalog.db"
-        with closing(history.catalog._get_connection()) as read, closing(sqlite3.connect(snapshot)) as dest:
-            read.backup(dest)
+        with closing(sqlite3.connect(snapshot)) as dest:
+            conn.backup(dest)
             if dest.execute("PRAGMA integrity_check").fetchone()[0] != "ok":
                 raise ValueError("SQLite snapshot failed its integrity check")
+        conn.commit()
         files["store/catalog.db"] = snapshot
         manifest = write_archive(output, BACKUP, dict(project=history.project, artifact_paths=artifact_paths), files)
     return dict(archive=str(output), files=len(files), checksum=manifest["checksum"], bytes=Path(output).stat().st_size)
@@ -95,6 +98,7 @@ def restore_project(archive, destination):
     destination = Path(destination).absolute()
     if destination.is_symlink() or destination.exists() and (not destination.is_dir() or any(destination.iterdir())):
         raise ValueError("Restore needs a fresh or empty project directory")
+    destination = destination.resolve()
     destination.parent.mkdir(parents=True, exist_ok=True)
     with staged_archive(archive, BACKUP, destination.parent) as (manifest, stage):
         if "store/catalog.db" not in manifest["files"] or any(
@@ -185,6 +189,18 @@ def _cached_previews(cache):
     return previews
 
 
+def _remove_cached_preview(path):
+    if path.is_dir() and not path.is_symlink():
+        # A concurrent regeneration can claim this name after the rename.
+        with tempfile.TemporaryDirectory(dir=path.parent, prefix=".retire-") as trash:
+            try:
+                path.rename(Path(trash) / "preview")
+            except FileNotFoundError:
+                pass
+    else:
+        path.unlink(missing_ok=True)
+
+
 def retention(history, *, apply=False, previews=False):
     # Readers hold the shared lease from before publishing an original until the
     # record transaction commits. Private staging directories are never candidates.
@@ -199,12 +215,7 @@ def retention(history, *, apply=False, previews=False):
         reclaim = sum(path.stat().st_size for path in originals) + (sum(cached.values()) if previews else 0)
         if apply:
             for path in targets:
-                if path.is_dir():
-                    # Give a simultaneous regeneration its own directory before cleanup.
-                    with tempfile.TemporaryDirectory(dir=path.parent, prefix=".retire-") as trash:
-                        path.rename(Path(trash) / "preview")
-                else:
-                    path.unlink(missing_ok=True)
+                _remove_cached_preview(path)
             for directory in {p.parent for p in targets}:
                 sync_dir(directory)
     return dict(dry_run=not apply, pinned_originals=len(pinned), unreferenced_originals=[p.name for p in originals],

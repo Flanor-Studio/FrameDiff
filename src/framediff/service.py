@@ -84,8 +84,7 @@ def list_captures_service(
     offset: int = 0,
     review_status: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """List captures with metadata, filters, pagination, and sync from disk."""
-    sync_captures_from_disk(store, catalog)
+    """List cataloged captures with metadata, filters, and pagination."""
     # Filesystem and computed fields must be resolved before sorting and paging.
     computed = sort_by in ("status", "review_status", "resolution")
     rows, total_count, scenarios = catalog.capture_page(
@@ -257,6 +256,9 @@ def crop_service(
     op_id = _record_operation(catalog, "crop_image", caller, None, {"frame_ref": frame_ref, "rect": rect}, parent_op_id)
     try:
         source = catalog.get_artifact(frame_ref)
+        if source is None and caller == "ui":
+            # UI/API callers may only crop catalogued artifacts, never arbitrary host paths.
+            raise SelectionError("artifact_not_found", f"Unknown artifact: {frame_ref}")
         path = Path(source.path if source else frame_ref).resolve()
         with Image.open(path) as image:
             effective = calculate_effective_crop(image.size, rect)
@@ -536,13 +538,13 @@ def inspect_service(
     scope: str = "recorded",
     caller: str = "cli",
     parent_op_id: Optional[str] = None,
+    *,
+    catalog: Optional[Catalog] = None,
 ) -> Tuple[Dict[str, Any], OperationRecord]:
     """Inspect recorded bundle runtime, live runtime, or static source declarations."""
     op_id = generate_operation_id("inspect")
-    catalog_path = Path(config.artifact_dir)
-    if not catalog_path.is_absolute():
-        catalog_path = root / catalog_path
-    catalog = Catalog(catalog_path / "catalog.db")
+    if catalog is None:
+        catalog = Catalog(store.base_dir / "catalog.db")
 
     catalog.record_operation_start(
         op_id=op_id,
@@ -562,7 +564,6 @@ def inspect_service(
         if scope == "source":
             if not adapter.has_adapter:
                 err = "No adapter configured to inspect source declarations."
-                catalog.record_operation_end(op_id, status="failed", error=err)
                 raise RuntimeError(err)
             adapter_res = adapter.inspect(object_name, parameters={"scope": "source"})
             if not adapter_res.supported:
@@ -571,7 +572,6 @@ def inspect_service(
                 return {"supported": False, "state_scope": "source_declaration", "error": err}, catalog.get_operation(op_id)  # type: ignore
             if not adapter_res.ok:
                 err = adapter_res.error or f"Failed inspecting object '{object_name}'"
-                catalog.record_operation_end(op_id, status="failed", error=err)
                 raise RuntimeError(err)
 
             res = {
@@ -585,7 +585,6 @@ def inspect_service(
         elif scope == "live":
             if not adapter.has_adapter:
                 err = "No adapter configured to inspect live runtime."
-                catalog.record_operation_end(op_id, status="failed", error=err)
                 raise RuntimeError(err)
             adapter_res = adapter.inspect(object_name, parameters={"scope": "live"})
             if not adapter_res.supported:
@@ -594,7 +593,6 @@ def inspect_service(
                 return {"supported": False, "state_scope": "actual_live_runtime", "error": err}, catalog.get_operation(op_id)  # type: ignore
             if not adapter_res.ok:
                 err = adapter_res.error or f"Failed inspecting live runtime for '{object_name}'"
-                catalog.record_operation_end(op_id, status="failed", error=err)
                 raise RuntimeError(err)
 
             res = {
@@ -608,17 +606,15 @@ def inspect_service(
         elif scope == "recorded":
             if not capture_id:
                 err = "Capture ID is required for recorded runtime inspection."
-                catalog.record_operation_end(op_id, status="failed", error=err)
                 raise ValueError(err)
 
             runtime_data = store.load_runtime(capture_id)
             if not runtime_data:
                 err = f"No runtime data found for capture '{capture_id}'."
-                catalog.record_operation_end(op_id, status="failed", error=err)
                 raise FileNotFoundError(err)
 
             if object_name:
-                objects = runtime_data.get("objects", {})
+                objects = runtime_data.get("objects") or {}
                 if object_name not in objects:
                     err = f"Object '{object_name}' was not recorded in capture '{capture_id}'. Historical inspection does not silently query live or source state."
                     catalog.record_operation_end(op_id, status="failed", error=err)
@@ -636,7 +632,6 @@ def inspect_service(
             return res, catalog.get_operation(op_id)  # type: ignore
         else:
             err = f"Unknown inspection scope '{scope}'. Supported scopes: recorded, live, source."
-            catalog.record_operation_end(op_id, status="failed", error=err)
             raise ValueError(err)
     except Exception as e:
         catalog.record_operation_end(op_id, status="failed", error=str(e))

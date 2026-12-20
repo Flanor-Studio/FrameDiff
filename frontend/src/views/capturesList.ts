@@ -2,7 +2,7 @@ import { anchor, read } from "./historyUi";
 import { html, identifier, reviewBadge, reviewLabels } from "../ui";
 import { api, CaptureSummary } from "../api";
 
-export function renderCapturesList(container: HTMLElement) {
+export function renderCapturesList(container: HTMLElement, signal: AbortSignal) {
   let captures: CaptureSummary[] = [];
   let total = 0;
   let page = 0;
@@ -67,6 +67,7 @@ export function renderCapturesList(container: HTMLElement) {
 
   const matches = container.querySelector<HTMLElement>("#subject-matches")!;
   let pending: AbortController | undefined;
+  let searchTimer: number | undefined;
   async function searchHistory(term: string) {
     pending?.abort();
     matches.replaceChildren();
@@ -88,6 +89,7 @@ export function renderCapturesList(container: HTMLElement) {
   }
 
   async function loadData(): Promise<void> {
+    window.clearTimeout(searchTimer);
     const id = ++requestId;
     void searchHistory(query.trim());
     try {
@@ -239,7 +241,10 @@ export function renderCapturesList(container: HTMLElement) {
   searchInput.addEventListener("input", () => {
     query = searchInput.value;
     page = 0;
-    loadData();
+    requestId++;
+    pending?.abort();
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(loadData, 200);
   });
 
   scenarioFilter.addEventListener("change", () => {
@@ -269,14 +274,11 @@ export function renderCapturesList(container: HTMLElement) {
     if (!contentDiv.contains(document.activeElement)) loadData();
   }, 5000);
 
-  // Cleanup on navigation away
-  const observer = new MutationObserver(() => {
-    if (!contentDiv.isConnected) {
-      clearInterval(pollInterval);
-      observer.disconnect();
-    }
-  });
-  observer.observe(document.body, { childList: true, subtree: true });
+  signal.addEventListener("abort", () => {
+    window.clearInterval(pollInterval);
+    window.clearTimeout(searchTimer);
+    pending?.abort();
+  }, { once: true });
 }
 
 const relativeTime = new Intl.RelativeTimeFormat(undefined, { numeric: "auto", style: "short" });

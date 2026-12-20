@@ -156,10 +156,17 @@ export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, pro
   reason.placeholder = "Reason for decision";
   reason.setAttribute("aria-label", "Decision reason");
   const draftKey = `review-draft:${project.id}:${branch}:${candidate?.id ?? revision}`;
-  const draft = JSON.parse(sessionStorage.getItem(draftKey) ?? "{}");
-  reviewer.value = draft.reviewer ?? "";
-  reason.value = draft.reason ?? "";
-  form.oninput = () => sessionStorage.setItem(draftKey, JSON.stringify({reviewer:reviewer.value, reason:reason.value}));
+  try {
+    const draft = JSON.parse(sessionStorage.getItem(draftKey) ?? "{}");
+    reviewer.value = typeof draft?.reviewer === "string" ? draft.reviewer : "";
+    reason.value = typeof draft?.reason === "string" ? draft.reason : "";
+  } catch {}
+  const saveDraft = () => {
+    try {
+      sessionStorage.setItem(draftKey, JSON.stringify({reviewer:reviewer.value, reason:reason.value}));
+    } catch {}
+  };
+  form.oninput = saveDraft;
   const submit = element("button", "Save decision", "btn btn-sm");
   const result = element("output");
   form.append(select("Review action", actions, action, value => { action = value; }),
@@ -171,7 +178,7 @@ export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, pro
       const params = new URLSearchParams({project:project.id, rev:revision, branch});
       const d = await write<Decision>("review?" + params, {action, observation:target, subject:subject.id,
         reviewer:reviewer.value.trim(), reason:reason.value.trim(), expected:state.expected});
-      sessionStorage.removeItem(draftKey);
+      try { sessionStorage.removeItem(draftKey); } catch {}
       if (saved) {
         saved(d);
         return;
@@ -186,7 +193,7 @@ export async function reviewPanel(root: HTMLElement, scope: URLSearchParams, pro
         const reload = element("button", "Refresh reference", "btn btn-sm");
         reload.type = "button";
         reload.onclick = () => {
-          sessionStorage.setItem(draftKey, JSON.stringify({reviewer:reviewer.value, reason:reason.value}));
+          saveDraft();
           if (refresh) refresh();
           else location.reload();
         };

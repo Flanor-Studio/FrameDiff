@@ -3,12 +3,15 @@
 from functools import lru_cache
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import re
 import shutil
 import subprocess
 import tempfile
+from threading import Lock
+import time
 
 from PIL import Image, ImageOps, UnidentifiedImageError
 
@@ -20,8 +23,14 @@ from .media import build_frame_index, compute_file_hash, decode_frames, get_deco
 @lru_cache(maxsize=1)
 def passthrough_flags():
     """Preserve the selected frame count on FFmpeg 4.4 and current builds."""
-    options = subprocess.run(["ffmpeg", "-hide_banner", "-h", "full"], capture_output=True,
-                             text=True, check=True, timeout=10).stdout
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found on system PATH")
+    try:
+        options = subprocess.run([ffmpeg, "-hide_banner", "-h", "full"], capture_output=True,
+                                 text=True, check=True, timeout=10).stdout
+    except subprocess.SubprocessError as exc:
+        raise RuntimeError(f"Could not query FFmpeg output options: {exc}") from exc
     return ["-fps_mode", "passthrough"] if "-fps_mode" in options else ["-vsync", "0"]
 
 
@@ -31,9 +40,13 @@ def frame_hashes(source, first, last, region=None):
     if region:
         x, y, w, h = region
         filters.extend(("format=rgba", f"crop={w}:{h}:{x}:{y}:exact=1"))
-    cmd = ["ffmpeg", "-nostdin", "-v", "error", "-i", str(source), "-map", "0:v:0", "-an", "-vf", ",".join(filters),
-           *passthrough_flags(), "-pix_fmt", "rgba", "-f", "framehash", "-"]
-    result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    flags = passthrough_flags()
+    cmd = [shutil.which("ffmpeg") or "ffmpeg", "-nostdin", "-v", "error", "-i", str(Path(source).resolve()), "-map", "0:v:0", "-an", "-vf", ",".join(filters),
+           *flags, "-frames:v", str(last - first + 1), "-pix_fmt", "rgba", "-f", "framehash", "-"]
+    try:
+        result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        raise ValueError(f"Could not decode the marked frames: {exc}") from exc
     if result.returncode:
         raise ValueError("Could not decode the marked frames: " + result.stderr.strip())
     hashes = result.stdout
@@ -85,6 +98,51 @@ def _measured_digest(path, file_identity):
     return compute_file_hash(path)
 
 
+@lru_cache(maxsize=256)
+def _still_digest(source, sha, region):
+    with Image.open(source) as original:
+        image = ImageOps.exif_transpose(original)
+        if region:
+            x, y, w, h = region
+            image = image.crop((x, y, x + w, y + h))
+        rgba = image.convert("RGBA")
+        alpha = rgba.getchannel("A")
+        if alpha.getextrema()[0] != 255:
+            rgba = Image.alpha_composite(Image.new("RGBA", rgba.size, (0, 0, 0, 255)), rgba)
+            rgba.putalpha(alpha)
+        return digest([rgba.size, hashlib.sha256(rgba.tobytes()).hexdigest()])
+
+
+
+_cache_lock = Lock()
+_last_cache_check = {}
+_MAX_CACHE_BYTES = 512 * 1024 * 1024
+
+
+def _trim_preview_cache(cache):
+    now = time.time()
+    with _cache_lock:
+        if now - _last_cache_check.get(cache, 0) < 60:
+            return
+        _last_cache_check[cache] = now
+        if len(_last_cache_check) > 32:
+            del _last_cache_check[next(iter(_last_cache_check))]
+    from .history_maintenance import _cached_previews, _remove_cached_preview
+    try:
+        entries = _cached_previews(cache)
+        remaining = sum(entries.values())
+        if remaining <= _MAX_CACHE_BYTES:
+            return
+        timestamps = {path: path.stat().st_mtime for path in entries}
+        for path in sorted(entries, key=timestamps.__getitem__):
+            if remaining <= _MAX_CACHE_BYTES or timestamps[path] >= now - 60:
+                break
+            _remove_cached_preview(path)
+            remaining -= entries[path]
+    except OSError as exc:
+        logging.getLogger(__name__).debug("Could not trim the preview cache at %s: %s", cache, exc)
+
+
 class OriginalMedia:
     def __init__(self, store):
         self.store = store
@@ -95,6 +153,7 @@ class OriginalMedia:
             if not path.resolve().is_relative_to(store.base_dir):
                 raise ValueError("History media directory is outside the artifact store")
             path.mkdir(parents=True, exist_ok=True)
+        _trim_preview_cache(self.cache)
 
     def path(self, sha):
         if not re.fullmatch("[a-f0-9]{64}", sha):
@@ -169,11 +228,8 @@ class OriginalMedia:
         if media["mime"].startswith("image/"):
             if mark.at_ms is not None or mark.end_ms is not None:
                 raise ValueError("A native still has no presentation time")
-            with Image.open(source) as image:
-                image = ImageOps.exif_transpose(image)
-                if mark.region:
-                    image = image.crop((x, y, x + w, y + h))
-                data["visual_digest"] = digest([image.size, hashlib.sha256(image.convert("RGBA").tobytes()).hexdigest()])
+            data["visual_digest"] = _still_digest(source, media["sha256"], tuple(mark.region or ()))
+            data["visual_digest_version"] = 2
             return data
 
         index = build_frame_index(source, self.cache)
@@ -197,6 +253,26 @@ class OriginalMedia:
             data["visual_digest"] = digest([size, times, pixels, mark.end_ms - frame.actual_ms])
         return data
 
+    def same_visual(self, before, after):
+        if before["visual_digest"] == after["visual_digest"]:
+            return True
+        observations = before, after
+        if not all(obs["media"]["mime"].startswith("image/") for obs in observations):
+            return False
+        # Older stills hashed hidden RGB. Recompute only legacy formats that can carry transparency.
+        try:
+            values = []
+            for obs in observations:
+                media = obs["media"]
+                value = obs["visual_digest"]
+                if not obs.get("visual_digest_version") and media["mime"] in ("image/png", "image/webp"):
+                    path = self.verified_path(media["sha256"])
+                    value = _still_digest(path, media["sha256"], tuple(obs.get("region") or ()))
+                values.append(value)
+            return values[0] == values[1]
+        except (OSError, ValueError):
+            return False
+
     def frame(self, obs, ordinal, crop=False):
         media = obs["media"]
         source = self.verified_path(media["sha256"])
@@ -209,7 +285,7 @@ class OriginalMedia:
         if is_image and not region:
             return source, media["mime"]
         generator = get_decoder_version() if not is_image else Image.__version__
-        cached = self.cache / (digest(["frame-v2", generator, media["sha256"], ordinal, region]) + ".png")
+        cached = self.cache / (digest(["frame-v3", generator, media["sha256"], ordinal, region]) + ".png")
         if cached.is_symlink() or not cached.resolve().is_relative_to(self.store.base_dir):
             raise ValueError("Derived media path is outside the artifact store")
         if not cached.exists():
@@ -217,9 +293,11 @@ class OriginalMedia:
                 dest = Path(temp) / "frame.png"
                 if not is_image:
                     index = build_frame_index(source, self.cache)
+                    recorded = obs["frame"]["identity"]
+                    if not (0 <= recorded["ordinal"] <= ordinal < index.frame_count):
+                        raise ValueError("Current decoder does not match the recorded frame timeline")
                     actual = index.relative_ms_for_ordinal(ordinal)
                     identity = index.frames[ordinal]
-                    recorded = obs["frame"]["identity"]
                     original_frame = index.frames[recorded["ordinal"]]
                     if original_frame.pts != recorded["pts"] or list(index.time_base) != recorded["time_base"]:
                         raise ValueError("Current decoder does not match the recorded frame timeline")

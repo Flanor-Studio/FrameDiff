@@ -327,3 +327,57 @@ def test_backup_and_restore_rejects_corrupted_events_sidecar(tmp_path):
     with pytest.raises(ValueError, match="invalid captures"):
         restore_project(tampered_store_backup, dest)
     assert not dest.exists()
+
+
+def test_backup_includes_recovered_index_and_restores_via_symlink(tmp_path):
+    import shutil
+
+    a, b = open_history(tmp_path / "a"), open_history(tmp_path / "b")
+    receipt = first(a)
+    shutil.copytree(a.records, b.records, dirs_exist_ok=True)
+    shutil.copytree(a.media.blobs, b.media.blobs, dirs_exist_ok=True)
+    archive = tmp_path / "recovered.backup"
+    backup_project(b, tmp_path / "b", archive)
+    with ZipFile(archive) as zipped:
+        db = tmp_path / "snapshot.db"
+        db.write_bytes(zipped.read("store/catalog.db"))
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute("SELECT id FROM vh_observations").fetchone()[0] == receipt["observations"][0]
+    # Include a capture so path rewriting must agree with ArtifactStore's resolved root.
+    publish_ingest(b.store, b.catalog, FIXTURE / "flow.mp4", dict(capture_id="run", project_id="demo"))
+    archive = tmp_path / "with-capture.backup"
+    backup_project(b, tmp_path / "b", archive)
+    alias = tmp_path / "alias"
+    alias.symlink_to(tmp_path / "b", target_is_directory=True)
+    result = restore_project(archive, alias / "restored")
+    restored = open_history(tmp_path / "b" / "restored")
+    assert result["destination"] == str((alias / "restored").resolve())
+    assert Path(restored.catalog.get_artifact("run_video").path).is_file()
+
+
+def test_pack_failure_removes_published_blobs_captures_and_envelopes(tmp_path, monkeypatch):
+    from framediff import history_pack
+
+    a, b = open_history(tmp_path / "a"), open_history(tmp_path / "b")
+    publish_ingest(a.store, a.catalog, FIXTURE / "flow.mp4", dict(capture_id="run", project_id="demo"))
+    submit(a, branch="main", subjects=[dict(key="game", kind="screen")],
+           observations=[dict(subject="game", capture="run", at_ms=400)])
+    submit(a, "next", parents=["a"], branch="main", observations=[dict(subject="game", file="game.png")])
+    archive = tmp_path / "failure.pack"
+    export_pack(a, archive)
+    publish = history_pack.publish_file
+
+    def fail(staged, destination, **kwargs):
+        publish(staged, destination, **kwargs)
+        if destination.parent == b.records and destination.name == "0000000000000002.json":
+            raise OSError("simulated full disk")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(history_pack, "publish_file", fail)
+        with pytest.raises(OSError, match="full disk"):
+            import_pack(b, archive)
+    assert not list(b.records.iterdir())
+    assert not list(b.media.blobs.iterdir())
+    assert not list(b.store.captures_dir.iterdir())
+    assert b.rebuild()["records"] == 0
+    assert import_pack(b, archive)["imported_records"] == 2

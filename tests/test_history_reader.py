@@ -317,3 +317,36 @@ def test_named_event_timeline_filters_events(reader):
     items = reader.history("victory.reveal", rev="candidate", event="reward")["items"]
     assert [(item["event"], item["match"]) for item in items] == [("reward", "ancestor")]
     assert reader.history("victory.reveal", rev="candidate", event="not-recorded")["items"] == []
+
+def test_invalid_cursor_positions_return_client_errors(reader, tmp_path):
+    from base64 import urlsafe_b64decode, urlsafe_b64encode
+    from fastapi.testclient import TestClient
+    from framediff.server import create_app
+
+    def corrupt(cursor, after):
+        scope, _ = json.loads(urlsafe_b64decode(cursor))
+        return urlsafe_b64encode(json.dumps([scope, after]).encode()).decode()
+
+    with TestClient(create_app(tmp_path), base_url="http://localhost") as client:
+        for path, params in [
+            ("map", {"rev": "main", "limit": 1}),
+            ("changes", {"head": "main", "base": "release", "limit": 1}),
+        ]:
+            endpoint = "/api/v1/history/query/" + path
+            cursor = client.get(endpoint, params=params).json()["next_cursor"]
+            assert cursor
+            for value in ([{}, "subject"], [False, None], [float("inf"), "key"]):
+                response = client.get(endpoint, params=params | {"cursor": corrupt(cursor, value)})
+                assert response.status_code == 400
+                assert response.json()["detail"]["code"] == "invalid_cursor"
+
+
+def test_subject_search_preserves_keys_with_null_labels(reader):
+    from framediff.catalog import Catalog
+
+    history = reader._history
+    with history.catalog._get_connection() as conn:
+        conn.execute("UPDATE vh_subjects SET data=json_set(data,'$.label',NULL) WHERE key='victory.reveal'")
+        conn.execute("DELETE FROM schema_version WHERE version=9")
+    Catalog(history.catalog.db_path)
+    assert reader.search("victory", rev="main")["items"][0]["key"] == "victory.reveal"

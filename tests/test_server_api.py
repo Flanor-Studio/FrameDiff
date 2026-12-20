@@ -308,3 +308,132 @@ def test_reviews_persistence_and_revision_history(mock_ui_env):
         filtered = client.get(f"/api/v1/captures?review_status={status}", headers=headers).json()
         assert filtered["total"] == 0
         assert filtered["scenarios"] == ["test_scene"]
+
+
+def _mutation_client(proj_dir):
+    client = TestClient(create_app(proj_dir), base_url="http://127.0.0.1:8484")
+    token = client.get("/api/v1/session").json()["csrf_token"]
+    return client, {"Origin": "http://127.0.0.1:8484", "X-CSRF-Token": token}
+
+
+def test_ui_route_never_serves_files_outside_ui_dist(mock_ui_env):
+    proj_dir, _, _ = mock_ui_env
+    client = TestClient(create_app(proj_dir), base_url="http://127.0.0.1:8484")
+    index = client.get("/").text
+    for path in ("http://127.0.0.1:8484//etc/passwd", "/%2e%2e/server.py", "/..%2Fserver.py"):
+        res = client.get(path)
+        assert res.status_code == 200 and res.text == index, path
+    assert client.get("/api/v1/does-not-exist").status_code == 404
+    assert client.get("/assets/does-not-exist.js").status_code == 404
+
+
+def test_ui_crop_rejects_host_paths(mock_ui_env, tmp_path):
+    proj_dir, _, catalog = mock_ui_env
+    from PIL import Image
+    secret = tmp_path / "secret.png"
+    Image.new("RGB", (8, 8)).save(secret)
+    client, headers = _mutation_client(proj_dir)
+    res = client.post("/api/v1/derivations/crop", headers=headers,
+                      json={"frame_ref": str(secret), "rect": [0, 0, 4, 4]})
+    assert res.status_code == 400
+    assert res.json()["detail"]["code"] == "artifact_not_found"
+
+
+def test_snapshot_api_confined_to_project_root(mock_ui_env, tmp_path):
+    proj_dir, _, _ = mock_ui_env
+    client, headers = _mutation_client(proj_dir)
+    for path in (str(tmp_path), "../", "/etc"):
+        res = client.post("/api/v1/snapshot", headers=headers, json={"path": path})
+        assert res.status_code == 403, path
+
+
+def test_invalid_review_is_rejected_without_poisoning_catalog(mock_ui_env):
+    proj_dir, _, catalog = mock_ui_env
+    client, headers = _mutation_client(proj_dir)
+    bad = {"target_type": "capture", "target_id": "cap_test_100", "reviewer": "x", "decision": "lgtm"}
+    assert client.post("/api/v1/reviews", headers=headers, json=bad).status_code == 422
+    with pytest.raises(ValueError):
+        catalog.save_review(review_id="r1", target_type="bogus", target_id="t", reviewer="x", decision="accepted")
+    assert client.get("/api/v1/reviews").status_code == 200
+    assert client.get("/api/v1/reviews").json()["reviews"] == []
+
+@pytest.mark.parametrize("endpoint", ["/api/v1/media/range-test", "/api/v1/history/artifacts/range-test"])
+def test_range_matrix(tmp_path, monkeypatch, endpoint):
+    from framediff.contracts import Artifact
+
+    (tmp_path / "framediff.json").write_text("{}")
+    app = create_app(tmp_path)
+    path = tmp_path / "clip.mp4"
+    data = bytes(range(250))
+    path.write_bytes(data)
+    Catalog(tmp_path / ".framediff" / "catalog.db").register_artifact(
+        Artifact(id="range-test", path=str(path), kind="video")
+    )
+    monkeypatch.setattr("framediff.history_routes.query_artifact", lambda *_: (path, {"mime": "video/mp4"}))
+    with TestClient(app, base_url="http://localhost") as client:
+        for header, expected, interval in [
+            ("bytes=100-", data[100:], "100-249"),
+            ("bytes=-100", data[-100:], "150-249"),
+            ("Bytes=0-0", data[:1], "0-0"),
+            ("bytes=248-999", data[-2:], "248-249"),
+        ]:
+            response = client.get(endpoint, headers={"Range": header})
+            assert response.status_code == 206
+            assert response.content == expected
+            assert response.headers["content-range"] == f"bytes {interval}/250"
+        assert client.get(endpoint, headers={"Range": "bytes=250-"}).status_code == 416
+        for invalid in ("bytes=20-10", "bytes=1-9extra", "wrong"):
+            assert client.get(endpoint, headers={"Range": invalid}).status_code == 400
+        multipart = client.get(endpoint, headers={"Range": "bytes=0-10,20-30"})
+        assert multipart.status_code == 206
+        assert multipart.headers["content-type"].startswith("multipart/byteranges;")
+        assert b"bytes 0-10/250" in multipart.content and b"bytes 20-30/250" in multipart.content
+
+        head = client.head(endpoint)
+        assert head.status_code == 200 and head.content == b""
+        assert head.headers["accept-ranges"] == "bytes"
+        assert head.headers["content-length"] == "250"
+        assert head.headers["etag"] and head.headers["last-modified"]
+        head = client.head(endpoint, headers={"Range": "bytes=-10"})
+        assert head.status_code == 206 and head.content == b""
+        assert head.headers["content-length"] == "10"
+        path.write_bytes(b"")
+        assert client.get(endpoint).content == b""
+        assert client.get(endpoint, headers={"Range": "bytes=0-"}).status_code == 416
+
+
+def test_ipv6_and_exact_browser_origin(tmp_path):
+    (tmp_path / "framediff.json").write_text("{}")
+    with TestClient(create_app(tmp_path), base_url="http://[::1]:8484") as client:
+        token = client.get("/api/v1/session").json()["csrf_token"]
+        path = "/api/v1/status/approve"
+        for header, source in [
+            ("Origin", "http://localhost.evil.com"),
+            ("Origin", "http://[::1]:8485"),
+            ("Referer", "http://127.0.0.1.evil.com/inspector"),
+            ("Origin", "null"),
+        ]:
+            response = client.post(path, headers={header: source, "X-CSRF-Token": token}, json={})
+            assert response.status_code == 403
+        assert client.post(path, headers={"Origin": "http://[::1]:8484", "X-CSRF-Token": token},
+                           json={}).status_code == 400
+        assert client.get("/api/v1/session", headers={"Host": "testserver"}).status_code == 403
+        assert client.get("/api/v1/captures", headers={"Sec-Fetch-Site": "cross-site"}).status_code == 403
+        for path in ("/api/v1/history/compare", "/api/v1/history/query/evidence",
+                     "/api/v1/history/observations/example/thumbnail"):
+            assert client.get(path, headers={"Sec-Fetch-Site": "same-site"}).status_code == 403
+        assert client.post("/api/v1/inspect?scope=live").json()["code"] == "invalid_csrf"
+        assert client.get("/api/v1/inspect?scope=live").status_code in (404, 405)
+
+
+def test_recorded_inspection_requires_post(mock_ui_env):
+    project, _, catalog = mock_ui_env
+    with TestClient(create_app(project), base_url="http://localhost") as client:
+        token = client.get("/api/v1/session").json()["csrf_token"]
+        response = client.post("/api/v1/inspect", params={"capture_id": "cap_test_100", "object_name": "player"},
+                               headers={"X-CSRF-Token": token})
+        assert response.status_code == 200
+        assert response.json()["data"]["details"]["position"]["x"] == 1
+        assert catalog.list_operations()[0].status == "succeeded"
+        assert client.get("/api/v1/captures/invalid!/runtime").status_code == 400
+        assert client.get("/api/v1/media/invalid!_video").status_code == 400

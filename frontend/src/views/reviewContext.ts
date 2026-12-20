@@ -17,8 +17,13 @@ export function reviewContext(parent: HTMLElement, baseline: Observation, candid
   const panel = element("details");
   panel.append(element("summary", "Gameplay events and runtime"));
   parent.append(panel);
+  let loaded = false;
+  let fetching = false;
+  let failure: HTMLElement | undefined;
   panel.ontoggle = async () => {
-    if (!panel.open || panel.childElementCount > 1) return;
+    if (!panel.open || loaded || fetching) return;
+    fetching = true;
+    failure?.remove();
     const loading = element("p", "Loading recording context…");
     panel.append(loading);
     try {
@@ -42,7 +47,13 @@ export function reviewContext(parent: HTMLElement, baseline: Observation, candid
         element("pre", JSON.stringify({events:changes.slice(0, 50), runtime}, null, 2), "review-context-data"));
       if (changes.length > 50) panel.append(element("p", "Showing the first 50 event differences."));
       panel.append(anchor("Open candidate recording", "#/captures/" + encodeURIComponent(candidate.capture!)));
-    } catch (error) { panel.append(element("p", String(error), "notice-box danger")); }
-    finally { loading.remove(); }
+      loaded = true;
+    } catch (error) {
+      failure = element("p", String(error), "notice-box danger");
+      panel.append(failure);
+    } finally {
+      loading.remove();
+      fetching = false;
+    }
   };
 }

@@ -1,4 +1,4 @@
-import { getSession } from "../api";
+import { fetchWithSession } from "../api";
 
 export interface Project {
   heads: string[]; name: string; id: string; revisions: string[]; variants: string[];
@@ -50,7 +50,8 @@ export function svgElement<K extends keyof SVGElementTagNameMap>(tag: K, attrs: 
 
 export function anchor(label: string, href: string) {
   const el = element("a", label);
-  el.href = href;
+  // Links can come from imported replay.json/packs; only allow in-app, same-origin or http(s) targets.
+  el.href = /^(#|\/(?![\/\\])|https?:\/\/)/i.test(href) ? href : "#/";
   return el;
 }
 
@@ -72,9 +73,9 @@ export function select(label: string, values: [string,string][], current: string
 }
 
 async function json<T>(response: Response): Promise<T> {
-  const payload = await response.json();
   if (!response.ok) {
-    const detail = payload.detail ?? payload.error ?? response.statusText;
+    const payload = await response.json().catch(() => null);
+    const detail = payload?.detail ?? payload?.error ?? (response.statusText || String(response.status));
     if (detail?.code === "reference_conflict") {
       const ids = (items: string[]) => items.length ? items.join(", ") : "none";
       throw Error(`Approved evidence changed. Expected ${ids(detail.expected)}. Current ${ids(detail.actual)}. Reload before reviewing again.`);
@@ -85,7 +86,7 @@ async function json<T>(response: Response): Promise<T> {
     if (detail?.code === "assignment_conflict") throw Error("The evidence assignment changed. Reload before reviewing again.");
     throw Error(typeof detail === "string" ? detail : JSON.stringify(detail));
   }
-  return payload;
+  return response.json() as Promise<T>;
 }
 
 export async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
@@ -93,9 +94,8 @@ export async function read<T>(path: string, signal?: AbortSignal): Promise<T> {
 }
 
 export async function write<T>(path: string, payload: object): Promise<T> {
-  const session = await getSession();
-  return json(await fetch("/api/v1/history/" + path, {
-    method: "POST", headers: {"Content-Type":"application/json", "X-CSRF-Token":session.token},
+  return json(await fetchWithSession("/api/v1/history/" + path, {
+    method: "POST",
     body: JSON.stringify(payload)
   }));
 }

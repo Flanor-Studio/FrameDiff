@@ -42,7 +42,7 @@ def ffmpeg_encoders():
     proc = subprocess.run(["ffmpeg", "-hide_banner", "-encoders"], capture_output=True, text=True,
                           timeout=5, check=True)
     return {fields[1] for line in proc.stdout.splitlines() if len(fields := line.split()) >= 2
-            and fields[0].startswith("V")}
+            and len(fields[0]) == 6 and fields[0].startswith("V") and fields[1] != "="}
 
 
 class Marks:

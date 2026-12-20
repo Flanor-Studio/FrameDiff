@@ -5,6 +5,8 @@ All subprocess calls pass argument lists directly with shell=False and bounded t
 
 from __future__ import annotations
 
+from array import array
+from collections import OrderedDict
 import hashlib
 import json
 import logging
@@ -14,10 +16,11 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
-from tempfile import NamedTemporaryFile
+from tempfile import NamedTemporaryFile, TemporaryDirectory, TemporaryFile
+from threading import Event, Lock, Timer
 from typing import Any, Dict, List, Optional, Sequence, Tuple, Union
 
-from PIL import Image, ImageChops, ImageDraw, ImageFont
+from PIL import Image, ImageChops, ImageDraw, ImageFont, ImageOps
 from pydantic import BaseModel, Field
 
 from framediff.contracts import FrameIdentity, FrameSelection, SelectionError
@@ -27,7 +30,11 @@ logger = logging.getLogger(__name__)
 DEFAULT_SUBPROCESS_TIMEOUT: float = 60.0
 
 # In-memory cache for frame indices keyed by (video_sha256, decoder_version)
-_FRAME_INDEX_CACHE: Dict[Tuple[str, str], FrameIndex] = {}
+_FRAME_INDEX_CACHE: OrderedDict[Tuple[str, str], FrameIndex] = OrderedDict()
+_FRAME_INDEX_LOCK = Lock()
+_MAX_CACHED_INDICES = 32
+_MAX_CACHED_FRAMES = 250_000
+_MAX_DISK_INDEX_FRAMES = 20_000
 
 _SHOWINFO_REGEX = re.compile(r"\[showinfo@sel_(\d+)[^\]]*\]\s+.*?\bpts:\s*(-?\d+)")
 
@@ -109,7 +116,7 @@ def check_ffmpeg(timeout: float = 10.0) -> Dict[str, Any]:
 
 def probe_media(file_path: Path | str, timeout: float = DEFAULT_SUBPROCESS_TIMEOUT) -> Dict[str, Any]:
     """Probe media file with ffprobe and return parsed streams and format info."""
-    file_path = Path(file_path)
+    file_path = Path(file_path).resolve()
     ffprobe_path = shutil.which("ffprobe")
     if not ffprobe_path:
         raise RuntimeError("ffprobe not found on system PATH")
@@ -136,12 +143,18 @@ def probe_media(file_path: Path | str, timeout: float = DEFAULT_SUBPROCESS_TIMEO
     data = json.loads(result.stdout)
     fmt = data.get("format", {})
     streams = data.get("streams", [])
-
-    duration_s = float(fmt.get("duration", 0.0) or 0.0)
-    duration_ms = int(duration_s * 1000)
-
     video_stream = next((s for s in streams if s.get("codec_type") == "video"), None)
     audio_stream = next((s for s in streams if s.get("codec_type") == "audio"), None)
+
+    duration_s = 0.0
+    for entry in (fmt, video_stream or audio_stream or {}):
+        try:
+            seconds = float(entry.get("duration", 0))
+        except (ValueError, TypeError):
+            continue
+        if math.isfinite(seconds) and seconds > 0:
+            duration_s = seconds
+            break
 
     width = int(video_stream.get("width")) if video_stream and video_stream.get("width") else None
     height = int(video_stream.get("height")) if video_stream and video_stream.get("height") else None
@@ -165,8 +178,17 @@ def probe_media(file_path: Path | str, timeout: float = DEFAULT_SUBPROCESS_TIMEO
             except (ValueError, ZeroDivisionError):
                 pass
 
+    duration_ms = math.ceil(duration_s * 1000)
+    if not duration_ms and video_stream:
+        try:
+            index = build_frame_index(file_path, timeout=timeout)
+        except (OSError, ValueError, RuntimeError):
+            pass
+        else:
+            # shortcut: estimate final-frame duration from nominal FPS, use packet durations for exact final-frame timing.
+            duration_ms = math.ceil(index.duration_ms + (1000 / fps if fps > 0 else 1))
     return {
-        "path": str(file_path.resolve()),
+        "path": str(file_path),
         "duration_ms": duration_ms,
         "width": width,
         "height": height,
@@ -244,103 +266,97 @@ def build_frame_index(
     decoder_version = get_decoder_version()
     cache_key = (video_sha256, decoder_version)
 
-    # Check cache directory if specified
     cache_file = None
     if cache_dir is not None:
         cache_dir_p = Path(cache_dir).resolve()
         cache_dir_p.mkdir(parents=True, exist_ok=True)
         dec_slug = hashlib.sha256(decoder_version.encode("utf-8")).hexdigest()[:16]
         cache_file = cache_dir_p / f"{video_sha256}_{dec_slug}.json"
-        if cache_file.is_file():
-            try:
-                data = json.loads(cache_file.read_text(encoding="utf-8"))
-                if (
-                    data.get("video_sha256") == video_sha256
-                    and data.get("decoder_version") == decoder_version
-                ):
-                    index = FrameIndex.model_validate(data)
-                    index.video_path = str(video_path)
-                    _FRAME_INDEX_CACHE[cache_key] = index
-                    return index
-            except Exception as e:
-                logger.warning("Corrupted or invalid frame index cache file %s: %s", cache_file, e)
 
-    # Check in-memory cache
-    if cache_key in _FRAME_INDEX_CACHE:
-        index = _FRAME_INDEX_CACHE[cache_key].model_copy(update={"video_path": str(video_path)})
-        if cache_file is not None:
+    with _FRAME_INDEX_LOCK:
+        cached = _FRAME_INDEX_CACHE.get(cache_key)
+        if cached is not None:
+            _FRAME_INDEX_CACHE.move_to_end(cache_key)
+    if cached is not None:
+        index = cached.model_copy(update={"video_path": str(video_path)})
+        if cache_file is not None and not cache_file.is_file():
             _write_index(cache_file, index)
         return index
 
-    # Run ffprobe
+    if cache_file is not None and not cache_file.is_symlink():
+        try:
+            if cache_file.stat().st_size <= 16 * 1024 * 1024:
+                index = FrameIndex.model_validate_json(cache_file.read_bytes())
+                if (index.video_sha256, index.decoder_version) == cache_key:
+                    _remember_index(cache_key, index)
+                    return index.model_copy(update={"video_path": str(video_path)})
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError) as exc:
+            logger.warning("Invalid frame index cache %s: %s", cache_file, exc)
+
     ffprobe_path = shutil.which("ffprobe")
     if not ffprobe_path:
         raise RuntimeError("ffprobe not found on system PATH")
 
     cmd = [
-        ffprobe_path,
-        "-v",
-        "error",
-        "-select_streams",
-        "v:0",
-        "-show_entries",
-        "stream=time_base,r_frame_rate,avg_frame_rate",
-        "-show_entries",
-        "frame=pts,pkt_pts,best_effort_timestamp",
-        "-show_frames",
-        "-print_format",
-        "json",
-        str(video_path),
+        ffprobe_path, "-v", "error", "-select_streams", "v:0",
+        "-show_entries", "stream=time_base:frame=pts,pkt_pts,best_effort_timestamp",
+        "-of", "compact", str(video_path),
     ]
+    timestamps = array("q")
+    time_base = None
+    with TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors:
+        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
+                              errors="replace") as proc:
+            timed_out = Event()
 
-    try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as e:
-        raise TimeoutError(f"ffprobe timed out after {timeout}s: {' '.join(cmd)}") from e
+            def kill_on_timeout():
+                if proc.poll() is None:
+                    timed_out.set()
+                    proc.kill()
 
-    if res.returncode != 0:
-        raise RuntimeError(f"ffprobe frame indexing failed ({res.returncode}): {res.stderr.strip()}")
+            timer = Timer(timeout, kill_on_timeout)
+            timer.start()
+            try:
+                for line in proc.stdout:
+                    section, _, fields = line.strip().partition("|")
+                    if section not in ("stream", "frame"):
+                        continue
+                    values = dict(field.split("=", 1) for field in fields.split("|") if "=" in field)
+                    if section == "stream":
+                        time_base = values.get("time_base")
+                    else:
+                        pts = next((values[key] for key in ("pts", "best_effort_timestamp", "pkt_pts")
+                                    if values.get(key) not in (None, "N/A")), None)
+                        if pts is None:
+                            raise RuntimeError(f"Frame {len(timestamps)} has no valid PTS in {video_path}")
+                        timestamps.append(int(pts))
+                result = proc.wait()
+            except BaseException:
+                proc.kill()
+                raise
+            finally:
+                timer.cancel()
+                timer.join()
+        if timed_out.is_set():
+            raise TimeoutError(f"ffprobe frame indexing timed out after {timeout}s: {video_path}")
+        if result:
+            errors.seek(0, os.SEEK_END)
+            errors.seek(max(0, errors.tell() - 4096))
+            raise RuntimeError(f"ffprobe frame indexing failed ({result}): {errors.read().strip()}")
 
-    probe_data = json.loads(res.stdout)
-    streams = probe_data.get("streams", [])
-    raw_frames = probe_data.get("frames", [])
-
-    if not raw_frames:
+    if not timestamps:
         raise RuntimeError(f"No video frames found in {video_path}")
-
     try:
-        numerator, denominator = map(int, streams[0]["time_base"].split("/", 1))
+        numerator, denominator = map(int, (time_base or "").split("/", 1))
         if numerator <= 0 or denominator <= 0:
             raise ValueError("non-positive time base")
-    except (IndexError, KeyError, TypeError, ValueError) as exc:
+    except ValueError as exc:
         raise RuntimeError(f"Video has no valid stream time base: {video_path}") from exc
     tb = numerator, denominator
-
-    frames: List[FrameIdentity] = []
-    for idx, f in enumerate(raw_frames):
-        pts_val = f.get("pts")
-        if pts_val is None:
-            pts_val = f.get("best_effort_timestamp")
-        if pts_val is None:
-            pts_val = f.get("pkt_pts")
-        if pts_val is None:
-            raise RuntimeError(f"Frame at ordinal {idx} has no valid PTS in {video_path}")
-
-        frames.append(
-            FrameIdentity(
-                video_sha256=video_sha256,
-                decoder_version=decoder_version,
-                ordinal=idx,
-                pts=int(pts_val),
-                time_base=tb,
-            )
-        )
+    frames = [FrameIdentity(video_sha256=video_sha256, decoder_version=decoder_version, ordinal=ordinal,
+                            pts=pts, time_base=tb) for ordinal, pts in enumerate(timestamps)]
 
     index = FrameIndex(
         video_sha256=video_sha256,
@@ -352,11 +368,24 @@ def build_frame_index(
 
     if cache_file is not None:
         _write_index(cache_file, index)
-    _FRAME_INDEX_CACHE[cache_key] = index
+    _remember_index(cache_key, index)
     return index
 
 
+def _remember_index(key: tuple[str, str], index: FrameIndex) -> None:
+    if index.frame_count > _MAX_CACHED_FRAMES:
+        return
+    with _FRAME_INDEX_LOCK:
+        _FRAME_INDEX_CACHE[key] = index
+        _FRAME_INDEX_CACHE.move_to_end(key)
+        while (len(_FRAME_INDEX_CACHE) > _MAX_CACHED_INDICES
+               or sum(item.frame_count for item in _FRAME_INDEX_CACHE.values()) > _MAX_CACHED_FRAMES):
+            _FRAME_INDEX_CACHE.popitem(last=False)
+
+
 def _write_index(path: Path, index: FrameIndex) -> None:
+    if index.frame_count > _MAX_DISK_INDEX_FRAMES:
+        return
     temp_path = None
     try:
         with NamedTemporaryFile(dir=path.parent, prefix=".frame-index-", delete=False) as stream:
@@ -447,60 +476,55 @@ def decode_frames(
     for _, out_p in selections_and_paths:
         Path(out_p).parent.mkdir(parents=True, exist_ok=True)
 
+    from .history_media import passthrough_flags
+
     n_sel = len(selections_and_paths)
-    if n_sel == 1:
-        sel, out_p = selections_and_paths[0]
-        fc = f"[0:v:0]select=\x27eq(n,{sel.identity.ordinal})\x27,showinfo@sel_0[v0]"
-        cmd = [
-            ffmpeg_path,
-            "-nostdin",
-            "-y",
-            "-copyts",
-            "-i",
-            str(video_path),
-            "-filter_complex",
-            fc,
-            "-map",
-            "[v0]",
-            "-vframes",
-            "1",
-            "-q:v",
-            "2",
-            str(out_p),
-        ]
-    else:
-        split_labels = "".join(f"[s{i}]" for i in range(n_sel))
-        branches = ";".join(
-            f"[s{i}]select=\x27eq(n,{sel.identity.ordinal})\x27,showinfo@sel_{i}[v{i}]"
-            for i, (sel, _) in enumerate(selections_and_paths)
-        )
-        fc = f"[0:v:0]split={n_sel}{split_labels};{branches}"
-        cmd = [ffmpeg_path, "-nostdin", "-y", "-copyts", "-i", str(video_path), "-filter_complex", fc]
-        for i, (_, out_p) in enumerate(selections_and_paths):
-            cmd.extend(["-map", f"[v{i}]", "-vframes", "1", "-q:v", "2", str(out_p)])
 
-    try:
-        res = subprocess.run(
-            cmd,
-            capture_output=True,
-            text=True,
-            check=False,
-            timeout=timeout,
-        )
-    except subprocess.TimeoutExpired as e:
-        raise TimeoutError(f"FFmpeg frame decode timed out after {timeout}s: {' '.join(cmd)}") from e
+    def decode(seek_seconds=None):
+        filters = []
+        if n_sel > 1:
+            labels = "".join(f"[s{i}]" for i in range(n_sel))
+            filters.append(f"[0:v:0]split={n_sel}{labels}")
+        seek_args = [] if seek_seconds is None else ["-seek_timestamp", "1", "-ss", f"{seek_seconds:.6f}"]
+        for i, (selection, _) in enumerate(selections_and_paths):
+            source = f"s{i}" if n_sel > 1 else "0:v:0"
+            identity = selection.identity
+            match = f"n,{identity.ordinal}" if seek_seconds is None else f"pts,{identity.pts}"
+            filters.append(f"[{source}]select='eq({match})',showinfo@sel_{i}[v{i}]")
+        cmd = [ffmpeg_path, "-nostdin", "-y", "-copyts", *seek_args, "-i", str(video_path),
+               "-filter_complex", ";".join(filters)]
+        for i, (_, output) in enumerate(selections_and_paths):
+            output = Path(output).resolve()
+            cmd.extend(["-map", f"[v{i}]", "-vframes", "1", "-q:v", "2", *passthrough_flags(), "-update", "1",
+                        *(["-pix_fmt", "rgba"] if output.suffix.lower() == ".png" else []), str(output)])
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"FFmpeg frame decode timed out after {timeout}s: {video_path}") from exc
+        if res.returncode != 0:
+            raise RuntimeError(f"FFmpeg frame decode failed ({res.returncode}): {res.stderr.strip()}")
+        return {int(match[1]): int(match[2]) for match in _SHOWINFO_REGEX.finditer(res.stderr)}
 
-    if res.returncode != 0:
-        raise RuntimeError(f"FFmpeg frame decode failed ({res.returncode}): {res.stderr.strip()}")
-
-    # Parse showinfo from stderr
-    logged_pts: Dict[int, int] = {}
-    for line in res.stderr.splitlines():
-        m = _SHOWINFO_REGEX.search(line)
-        if m:
-            b_idx = int(m.group(1))
-            pts_val = int(m.group(2))
-            logged_pts[b_idx] = pts_val
+    with _FRAME_INDEX_LOCK:
+        index = _FRAME_INDEX_CACHE.get((sha, decoder))
+    target_pts = {sel.identity.pts for sel, _ in selections_and_paths}
+    logged_pts = {}
+    if index is not None and min(sel.actual_ms for sel, _ in selections_and_paths) > 2_000:
+        # Ordinal fallback preserves identity for duplicate timestamps and inaccurate container seeks.
+        if sum(frame.pts in target_pts for frame in index.frames) == len(target_pts) and all(
+            0 <= sel.identity.ordinal < index.frame_count and index.frames[sel.identity.ordinal] == sel.identity
+            for sel, _ in selections_and_paths
+        ):
+            num, den = index.time_base
+            seek_seconds = min(target_pts) * num / den - 0.25
+            if seek_seconds > 0:
+                try:
+                    logged_pts = decode(seek_seconds)
+                except RuntimeError:
+                    logger.debug("Timestamp seek failed for %s; decoding by ordinal", video_path, exc_info=True)
+    if any(logged_pts.get(i) != sel.identity.pts or not Path(path).is_file()
+           for i, (sel, path) in enumerate(selections_and_paths)):
+        logged_pts = decode()
 
     results: List[Dict[str, Any]] = []
     for i, (sel, out_p) in enumerate(selections_and_paths):
@@ -552,51 +576,10 @@ def find_nearest_frame_pts(
     timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
 ) -> int:
     """Find the exact presentation timestamp (ms) nearest to target_ms using ffprobe."""
-    ffprobe_path = shutil.which("ffprobe")
-    if not ffprobe_path:
-        return target_ms
-
-    target_s = max(0.0, target_ms / 1000.0)
-    start_s = max(0.0, target_s - 0.5)
-    read_interval = f"{start_s:.3f}%+1.0"
-
-    cmd = [
-        ffprobe_path,
-        "-v",
-        "error",
-        "-read_intervals",
-        read_interval,
-        "-select_streams",
-        "v:0",
-        "-show_frames",
-        "-show_entries",
-        "frame=pkt_pts_time,best_effort_timestamp_time",
-        "-print_format",
-        "json",
-        str(video_path),
-    ]
-
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
-        if res.returncode == 0:
-            data = json.loads(res.stdout)
-            frames = data.get("frames", [])
-            closest_diff = float("inf")
-            best_pts_ms = target_ms
-            for f in frames:
-                t_str = f.get("best_effort_timestamp_time") or f.get("pkt_pts_time")
-                if t_str is not None:
-                    pts_s = float(t_str)
-                    pts_ms = int(pts_s * 1000)
-                    diff = abs(pts_ms - target_ms)
-                    if diff < closest_diff:
-                        closest_diff = diff
-                        best_pts_ms = pts_ms
-            return best_pts_ms
-    except Exception as e:
-        logger.debug("Failed finding exact PTS via ffprobe: %s", e)
-
-    return target_ms
+    index = build_frame_index(video_path, timeout=timeout)
+    numerator, denominator = index.time_base
+    pts = min(index.frames, key=lambda frame: abs(frame.pts * 1000 * numerator / denominator - target_ms)).pts
+    return int(pts * 1000 * numerator / denominator)
 
 
 def extract_frame(
@@ -683,7 +666,8 @@ def crop_image(
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
 
-    with Image.open(input_path) as img:
+    with Image.open(input_path) as source:
+        img = ImageOps.exif_transpose(source)
         orig_w, orig_h = img.size
         effective_rect = calculate_effective_crop((orig_w, orig_h), rect)
         left, top, crop_w, crop_h = effective_rect
@@ -714,55 +698,7 @@ def extract_clip(
     timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
 ) -> Dict[str, Any]:
     """Extract a short video interval."""
-    ffmpeg_path = shutil.which("ffmpeg")
-    if not ffmpeg_path:
-        raise RuntimeError("ffmpeg not found on system PATH")
-
-    if to_ms <= from_ms:
-        raise ValueError(f"Invalid clip bounds: from_ms={from_ms} must be less than to_ms={to_ms}")
-
-    video_path = Path(video_path).resolve()
-    output_path = Path(output_path).resolve()
-    output_path.parent.mkdir(parents=True, exist_ok=True)
-    from_s = max(0.0, from_ms / 1000.0)
-    duration_s = (to_ms - from_ms) / 1000.0
-
-    cmd = [
-        ffmpeg_path,
-        "-y",
-        "-ss",
-        f"{from_s:.3f}",
-        "-i",
-        str(video_path),
-        "-t",
-        f"{duration_s:.3f}",
-        "-c:v",
-        "libx264",
-        "-c:a",
-        "aac",
-        "-avoid_negative_ts",
-        "make_zero",
-        str(output_path),
-    ]
-
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        raise TimeoutError(f"ffmpeg clip extraction timed out after {timeout}s: {' '.join(cmd)}") from e
-
-    if res.returncode != 0 or not output_path.exists():
-        raise RuntimeError(f"ffmpeg clip extraction failed: {res.stderr.strip()}")
-
-    content_hash = compute_file_hash(output_path)
-    probe_info = probe_media(output_path, timeout=timeout)
-
-    return {
-        "path": str(output_path),
-        "duration_ms": to_ms - from_ms,
-        "width": probe_info.get("width"),
-        "height": probe_info.get("height"),
-        "content_hash": content_hash,
-    }
+    return _extract_interval(video_path, output_path, from_ms, to_ms, timeout, audio=False)
 
 
 def extract_audio(
@@ -773,46 +709,49 @@ def extract_audio(
     timeout: float = DEFAULT_SUBPROCESS_TIMEOUT,
 ) -> Dict[str, Any]:
     """Extract audio interval from recording."""
+    return _extract_interval(video_path, output_path, from_ms, to_ms, timeout, audio=True)
+
+
+def _extract_interval(video_path, output_path, from_ms, to_ms, timeout, *, audio):
     ffmpeg_path = shutil.which("ffmpeg")
     if not ffmpeg_path:
         raise RuntimeError("ffmpeg not found on system PATH")
 
-    if to_ms <= from_ms:
-        raise ValueError(f"Invalid audio bounds: from_ms={from_ms} must be less than to_ms={to_ms}")
-
+    start = max(0, from_ms)
+    duration = to_ms - start
+    if duration <= 0:
+        raise ValueError(f"Invalid interval: from_ms={from_ms}, to_ms={to_ms}")
     video_path = Path(video_path).resolve()
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    from_s = max(0.0, from_ms / 1000.0)
-    duration_s = (to_ms - from_ms) / 1000.0
+    if audio:
+        if not probe_media(video_path, timeout=timeout)["has_audio"]:
+            raise ValueError("The recording has no audio stream")
+        options = ["-map", "0:a:0", "-vn"]
+    else:
+        from .history_media import passthrough_flags
+        options = ["-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
+                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", *passthrough_flags()]
 
-    cmd = [
-        ffmpeg_path,
-        "-y",
-        "-ss",
-        f"{from_s:.3f}",
-        "-i",
-        str(video_path),
-        "-t",
-        f"{duration_s:.3f}",
-        "-vn",
-        str(output_path),
-    ]
-
-    try:
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
-    except subprocess.TimeoutExpired as e:
-        raise TimeoutError(f"ffmpeg audio extraction timed out after {timeout}s: {' '.join(cmd)}") from e
-
-    if res.returncode != 0 or not output_path.exists():
-        raise RuntimeError(f"ffmpeg audio extraction failed: {res.stderr.strip()}")
-
-    content_hash = compute_file_hash(output_path)
-    return {
-        "path": str(output_path),
-        "duration_ms": to_ms - from_ms,
-        "content_hash": content_hash,
-    }
+    with TemporaryDirectory(dir=output_path.parent, prefix=".media-") as temp:
+        staged = Path(temp) / ("output" + output_path.suffix)
+        cmd = [ffmpeg_path, "-nostdin", "-v", "error", "-ss", f"{start / 1000:.6f}", "-i", str(video_path),
+               "-t", f"{duration / 1000:.6f}", *options, str(staged)]
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=timeout)
+        except subprocess.TimeoutExpired as exc:
+            raise TimeoutError(f"FFmpeg extraction timed out after {timeout}s: {video_path}") from exc
+        if res.returncode != 0 or not staged.is_file():
+            raise RuntimeError(f"FFmpeg extraction failed: {res.stderr.strip()}")
+        probe_info = probe_media(staged, timeout=timeout)
+        if not probe_info["duration_ms"]:
+            raise ValueError("No media found in the requested interval")
+        result = {"path": str(output_path), "duration_ms": min(duration, probe_info["duration_ms"]),
+                  "content_hash": compute_file_hash(staged)}
+        if not audio:
+            result.update(width=probe_info["width"], height=probe_info["height"])
+        staged.replace(output_path)
+        return result
 
 
 def create_contact_sheet(
@@ -830,7 +769,8 @@ def create_contact_sheet(
 
     images: List[Tuple[Image.Image, int | float]] = []
     for f_path, ts in frame_items:
-        img = Image.open(f_path).convert("RGB")
+        with Image.open(f_path) as source:
+            img = ImageOps.exif_transpose(source).convert("RGB")
         aspect = img.height / img.width
         thumb_height = int(thumb_width * aspect)
         thumb = img.resize((thumb_width, thumb_height), Image.Resampling.LANCZOS)
@@ -885,8 +825,9 @@ def create_side_by_side_image(
     """Combine before and after images side by side with headers."""
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    img_b = Image.open(before_path).convert("RGB")
-    img_a = Image.open(after_path).convert("RGB")
+    with Image.open(before_path) as before, Image.open(after_path) as after:
+        img_b = ImageOps.exif_transpose(before).convert("RGB")
+        img_a = ImageOps.exif_transpose(after).convert("RGB")
 
     target_h = max(img_b.height, img_a.height)
     if img_b.height != target_h:
@@ -932,8 +873,9 @@ def create_diff_image(
     """Generate a pixel difference diagnostic image."""
     output_path = Path(output_path).resolve()
     output_path.parent.mkdir(parents=True, exist_ok=True)
-    img_b = Image.open(before_path).convert("RGB")
-    img_a = Image.open(after_path).convert("RGB")
+    with Image.open(before_path) as before, Image.open(after_path) as after:
+        img_b = ImageOps.exif_transpose(before).convert("RGB")
+        img_a = ImageOps.exif_transpose(after).convert("RGB")
 
     w = min(img_b.width, img_a.width)
     h = min(img_b.height, img_a.height)
@@ -972,27 +914,31 @@ def create_side_by_side_video(
     a_start_s = max(0.0, start_after_ms / 1000.0)
     dur_s = max(0.1, duration_ms / 1000.0)
 
-    filter_complex = "[0:v]scale=-1:720[v0];[1:v]scale=-1:720[v1];[v0][v1]hstack=inputs=2[outv]"
+    from .history_media import passthrough_flags
+    scale = "setpts=PTS-STARTPTS,scale='max(2,trunc(720*dar/2)*2)':720,setsar=1"
+    filter_complex = f"[0:v]{scale}[v0];[1:v]{scale}[v1];[v0][v1]hstack=inputs=2[outv]"
 
     cmd = [
         ffmpeg_path,
+        "-nostdin",
         "-y",
         "-ss",
         f"{b_start_s:.3f}",
         "-t",
         f"{dur_s:.3f}",
         "-i",
-        str(before_video),
+        str(Path(before_video).resolve()),
         "-ss",
         f"{a_start_s:.3f}",
         "-t",
         f"{dur_s:.3f}",
         "-i",
-        str(after_video),
+        str(Path(after_video).resolve()),
         "-filter_complex",
         filter_complex,
         "-map",
         "[outv]",
+        *passthrough_flags(),
         "-c:v",
         "libx264",
         "-pix_fmt",

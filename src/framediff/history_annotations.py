@@ -46,7 +46,7 @@ def recurrence(conn, project, rev, subject, baseline, candidate):
 def active_mute(conn, project, fingerprint):
     row = conn.execute("""SELECT data FROM vh_annotations WHERE project=?
                           AND json_extract(data,'$.fingerprint')=?
-                          ORDER BY json_extract(data,'$.created_at') DESC,id DESC LIMIT 1""",
+                          ORDER BY sequence DESC LIMIT 1""",
                        (project, fingerprint)).fetchone()
     state = json.loads(row[0]) if row else None
     return state if state and state["action"] == "mute" else None

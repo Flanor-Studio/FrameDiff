@@ -70,8 +70,13 @@ async function init() {
   onLiveSync(() => invalidateHistoryCache());
 
   const copyLinkBtn = document.getElementById("copy-link-btn") as HTMLButtonElement;
-  copyLinkBtn.onclick = () => {
-    navigator.clipboard.writeText(window.location.href);
+  copyLinkBtn.onclick = async () => {
+    try {
+      await navigator.clipboard.writeText(window.location.href);
+    } catch {
+      copyLinkBtn.textContent = "Copy failed";
+      return;
+    }
     copyLinkBtn.textContent = "Copied!";
     setTimeout(() => {
       copyLinkBtn.innerHTML = `
@@ -81,10 +86,15 @@ async function init() {
     }, 2000);
   };
 
+  let routeCleanup = new AbortController();
   function handleRoute() {
+    routeCleanup.abort();
+    routeCleanup = new AbortController();
+    const { signal } = routeCleanup;
     const mainContent = document.createElement("div");
     document.getElementById("main-content")!.replaceChildren(mainContent);
-    const hash = window.location.hash || "#/map?mode=diff";
+    const hash = window.location.hash || (location.pathname === "/"
+      ? "#/map?mode=diff" : "#" + location.pathname + location.search);
     const [pathPart, queryPart] = hash.slice(1).split("?");
     const params = new URLSearchParams(queryPart || "");
 
@@ -103,22 +113,26 @@ async function init() {
     if (pathPart === "/status") {
       const statusParams = new URLSearchParams(params);
       statusParams.set("mode", "diff");
-      renderMapView(mainContent, statusParams);
+      renderMapView(mainContent, statusParams, signal);
     } else if (pathPart === "/review") {
       renderReviewView(mainContent, params);
     } else if (pathPart === "/map") {
-      renderMapView(mainContent, params);
+      renderMapView(mainContent, params, signal);
     } else if (pathPart === "/replay") {
       renderReplayView(mainContent, params);
     } else if (pathPart.startsWith("/captures/")) {
-      const captureId = decodeURIComponent(pathPart.slice("/captures/".length));
-      renderCaptureDetail(mainContent, captureId, params);
+      try {
+        const captureId = decodeURIComponent(pathPart.slice("/captures/".length));
+        void renderCaptureDetail(mainContent, captureId, params, signal);
+      } catch {
+        mainContent.textContent = "Invalid capture address.";
+      }
     } else if (pathPart === "/compare") {
       renderCompareView(mainContent, params);
     } else if (pathPart === "/activity") {
       renderActivityView(mainContent);
     } else {
-      renderCapturesList(mainContent);
+      renderCapturesList(mainContent, signal);
     }
   }
 

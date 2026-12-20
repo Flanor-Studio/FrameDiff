@@ -2,7 +2,7 @@
  * Live CLI <-> UI synchronization client powered by Server-Sent Events (/api/v1/events).
  */
 
-import { getSyncState } from "./api";
+import { getSyncState, refreshSession } from "./api";
 
 export interface SyncDetail {
   state_version: string;
@@ -72,20 +72,25 @@ function connect() {
 
   const es = new EventSource("/api/v1/events");
   source = es;
+  let pendingHello: SyncDetail | null = null;
 
-  es.addEventListener("hello", (event) => {
+  es.addEventListener("hello", async (event) => {
     try {
-      const data = JSON.parse((event as MessageEvent).data) as SyncDetail;
-      handleFingerprint(data, true);
+      pendingHello = JSON.parse((event as MessageEvent).data) as SyncDetail;
+      await refreshSession();
+      if (source === es && pendingHello) handleFingerprint(pendingHello, true);
     } catch {
-      setPill("synced");
+      if (source === es) setPill("reconnecting");
+    } finally {
+      pendingHello = null;
     }
   });
 
   es.addEventListener("state-changed", (event) => {
     try {
       const data = JSON.parse((event as MessageEvent).data) as SyncDetail;
-      handleFingerprint(data);
+      if (pendingHello) pendingHello = data;
+      else handleFingerprint(data);
     } catch {
       setPill("synced");
     }
@@ -96,10 +101,11 @@ function connect() {
       window.clearTimeout(reconnectTimer);
       reconnectTimer = null;
     }
-    setPill("synced");
   };
 
   es.onerror = () => {
+    if (updatingTimer !== null) window.clearTimeout(updatingTimer);
+    updatingTimer = null;
     setPill("reconnecting");
     if (es.readyState === EventSource.CLOSED && reconnectTimer === null) {
       reconnectTimer = window.setTimeout(() => {
@@ -121,6 +127,16 @@ export function startLiveSync(pill?: HTMLElement | null) {
   started = true;
   setPill("synced");
   connect();
+  window.addEventListener("pagehide", () => {
+    source?.close();
+    source = null;
+    if (reconnectTimer !== null) window.clearTimeout(reconnectTimer);
+    if (updatingTimer !== null) window.clearTimeout(updatingTimer);
+    reconnectTimer = updatingTimer = null;
+  });
+  window.addEventListener("pageshow", (event) => {
+    if (event.persisted) connect();
+  });
 
   document.addEventListener("visibilitychange", () => {
     if (document.visibilityState === "visible") {

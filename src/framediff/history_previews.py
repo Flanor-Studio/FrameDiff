@@ -1,8 +1,8 @@
 """Render bounded evidence while preserving its address and original timeline."""
 
-from contextlib import closing
 import errno
 import json
+import logging
 import math
 import os
 from pathlib import Path
@@ -14,7 +14,7 @@ from urllib.parse import urlencode
 from PIL import Image, ImageDraw, ImageOps
 
 from .history import ancestors
-from .history_media import digest, packed, passthrough_flags, variant_key
+from .history_media import _measured_digest, digest, packed, passthrough_flags, variant_key
 from .history_pixels import compare_pixels
 from .history_query import permalink
 from .history_reader import (
@@ -39,7 +39,7 @@ def _bounds(max_bytes, max_size, items):
 
 
 def _observations(history, subject, rev, variant, branch, against, pinned, event, *, check=False):
-    with closing(history.catalog._get_connection()) as conn:
+    with history.catalog._get_connection() as conn:
         conn.execute("BEGIN")
         pid, revision, revisions, ref = revision_context(history, conn, rev)
         declaration = find_subject(conn, history.project, revision, subject)
@@ -115,7 +115,7 @@ def _observations(history, subject, rev, variant, branch, against, pinned, event
         elif baseline and _geometry(baseline) != _geometry(candidate):
             result.update(status="incompatible", reason="Viewport, variant, region or interval type differs")
         elif baseline:
-            result["status"] = "unchanged" if baseline["visual_digest"] == candidate["visual_digest"] else "changed"
+            result["status"] = "unchanged" if history.media.same_visual(baseline, candidate) else "changed"
         else:
             result["status"] = "exact"
         result["address"] = (result["candidate"] or {}).get("address") or permalink(pid, revision, sid)
@@ -196,13 +196,20 @@ def artifact(history, artifact_id):
     if directory.is_symlink() or not directory.resolve().is_relative_to(history.media.cache):
         raise HistoryQueryError("artifact_not_found", "Unknown derived artifact")
     try:
-        with (directory / "meta.json").open(encoding="utf-8") as stream:
+        metadata = directory / "meta.json"
+        if metadata.is_symlink() or metadata.stat().st_size > 64 * 1024:
+            raise ValueError("Invalid artifact metadata")
+        with metadata.open(encoding="utf-8") as stream:
             meta = json.load(stream)
-        media = directory / ("media.mp4" if meta["mime"] == "video/mp4" else "media.png")
-        if (media.is_symlink() or media.stat().st_size != meta["bytes"] or
-                compute_file_hash(media) != meta["sha256"]):
+        filename = {"video/mp4": "media.mp4", "image/png": "media.png"}[meta["mime"]]
+        media = directory / filename
+        if media.is_symlink():
+            raise ValueError("Artifact cannot be a symbolic link")
+        st = media.stat()
+        identity = (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+        if not media.is_file() or st.st_size != meta["bytes"] or _measured_digest(media, identity) != meta["sha256"]:
             raise ValueError("Artifact checksum")
-    except (OSError, ValueError, KeyError) as exc:
+    except (OSError, ValueError, TypeError, KeyError) as exc:
         raise HistoryQueryError("artifact_not_found", "Derived artifact is unavailable. Run the evidence query again.") from exc
     return media, meta
 
@@ -217,7 +224,9 @@ def _recorded_index(history, obs):
     source = history.media.verified_path(obs["media"]["sha256"])
     index = build_frame_index(source, history.media.cache)
     identity = obs["frame"]["identity"]
-    if index.frames[identity["ordinal"]].pts != identity["pts"] or list(index.time_base) != identity["time_base"]:
+    if (not 0 <= identity["ordinal"] <= obs["last_frame"] < index.frame_count
+        or index.frames[identity["ordinal"]].pts != identity["pts"]
+        or list(index.time_base) != identity["time_base"]):
         raise HistoryQueryError("timeline_mismatch", "Decoder does not match the recorded frame timeline")
     return index
 
@@ -266,11 +275,14 @@ def _render_clip(history, obs, dest, first, last, duration, size, max_bytes):
     try:
         subprocess.run(command, check=True, capture_output=True, timeout=60)
         media = probe_media(dest, timeout=15)
+        rendered = build_frame_index(dest)
     except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+        stderr = getattr(exc, "stderr", b"")
+        details = stderr.decode(errors="replace").strip() if isinstance(stderr, bytes) else stderr
+        logging.getLogger(__name__).warning("Could not render video interval: %s", details or exc)
         raise HistoryQueryError("media_unavailable", "Could not render the selected video interval") from exc
     if not media["has_video"] or not media["duration_ms"]:
         raise HistoryQueryError("media_unavailable", "The preview did not contain decodable video")
-    rendered = build_frame_index(dest)
     if len(rendered.frames) != last - first + 1:
         raise HistoryQueryError("limit_exceeded", "The clip exceeded the byte limit or could not preserve the selected frames")
     return dict(mime="video/mp4", width=media["width"], height=media["height"], duration_ms=media["duration_ms"],
@@ -315,7 +327,7 @@ def _make_artifact(history, pid, obs, form, frame, offset, size, items, max_byte
     parameters = [form, [ordinals[0], ordinals[-1]] if form == "clip" else ordinals,
                   obs.get("region") if form == "region" else None, size, end_ms, max_bytes if form == "clip" else None]
     sha = obs["media"]["sha256"]
-    aid = digest(["history-preview-v1", sha, generator, parameters])
+    aid = digest(["history-preview-v2", sha, generator, parameters])
 
     def render(dest):
         if form == "clip":
@@ -446,7 +458,7 @@ def evidence(history, subject, *, rev=None, variant=None, branch=None, against=N
         try:
             rendered = _make_artifact(history, result["project_id"], selected, form,
                                       frame if role == "candidate" else None, offset_ms, max_size, items, remaining)
-        except (HistoryQueryError, OSError, ValueError) as exc:
+        except (HistoryQueryError, OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
             result.setdefault("artifact_errors", []).append(dict(
                 role=role, code=getattr(exc, "code", "media_unavailable"), message=str(exc)))
             continue

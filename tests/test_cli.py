@@ -168,3 +168,24 @@ def test_cli_history_verify_unhealthy_exits_nonzero(mock_project: Path):
     assert unhealthy_data["ok"] is False
     assert unhealthy_data["data"]["healthy"] is False
     assert removed_sha in unhealthy_data["data"]["history"]["missing_or_corrupt_objects"]
+
+
+def test_asset_sync_reports_adapter_failure(mock_project):
+    from framediff.cli import get_environment
+    from framediff.store import PRIMARY_CONFIG_FILENAME
+    import sys
+
+    root, config, _, catalog = get_environment(str(mock_project))
+    catalog.register_assets([dict(id="existing", path="existing.png")])
+    config.adapter_command = [sys.executable, "-c", "raise SystemExit('adapter failed')"]
+    (root / PRIMARY_CONFIG_FILENAME).write_text(config.model_dump_json())
+    response = run_gobs("assets", "sync", cwd=mock_project)
+    assert response.returncode != 0
+    assert "adapter failed" in json.loads(response.stdout)["error"]
+    assert catalog.search_assets("existing")
+
+
+def test_approve_rejects_retire_with_approval_subjects(mock_project):
+    response = run_gobs("approve", "game", "--retire", "other", cwd=mock_project)
+    assert response.returncode == 2
+    assert "--retire" in response.stderr

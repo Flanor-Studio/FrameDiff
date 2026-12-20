@@ -193,3 +193,28 @@ def test_real_window_requires_an_explicit_nonzero_id(project, window):
         result = subprocess.run(cmd + selector, capture_output=True, text=True, timeout=10)
         assert result.returncode and "--window-id" in json.loads(result.stdout)["error"]
     assert not list((project / ".framediff" / "captures").iterdir())
+
+
+def test_recorder_accepts_high_numbered_command_pipe():
+    if sys.platform != "linux":
+        pytest.skip("Linux X11 file descriptors")
+    import fcntl
+    import resource
+    from framediff.x11_provider import watch_session
+
+    if resource.getrlimit(resource.RLIMIT_NOFILE)[0] <= 1100:
+        pytest.skip("File descriptor limit is too low")
+    read, write = os.pipe()
+    high = fcntl.fcntl(read, fcntl.F_DUPFD, 1100)
+    os.close(read)
+    try:
+        os.write(write, b"cancel\n")
+        with subprocess.Popen([sys.executable, "-c", "import time; time.sleep(30)"],
+                              stdin=subprocess.PIPE, stderr=subprocess.PIPE) as proc:
+            try:
+                assert watch_session(proc, high, lambda: True)["cancelled"]
+            finally:
+                proc.kill()
+    finally:
+        os.close(high)
+        os.close(write)

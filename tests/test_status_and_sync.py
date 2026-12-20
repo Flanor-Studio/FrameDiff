@@ -38,7 +38,7 @@ def _run_cli(project: Path, *args: str, expect_code: int = 0) -> subprocess.Comp
     return proc
 
 
-def test_status_cli_api_and_verify_agree_across_all_buckets(tmp_path: Path):
+def test_status_cli_api_and_verify_agree_across_all_buckets(tmp_path: Path, monkeypatch, capsys):
     run_init(tmp_path, template="folder", source_dir="captures")
     cap_dir = tmp_path / "captures"
 
@@ -99,7 +99,7 @@ def test_status_cli_api_and_verify_agree_across_all_buckets(tmp_path: Path):
 
     # 3. HTTP `GET /api/v1/status`
     app = create_app(tmp_path)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
     api_resp = client.get("/api/v1/status", params={"head": "r2", "against": "r1"})
     assert api_resp.status_code == 200
     api_status = api_resp.json()
@@ -113,8 +113,14 @@ def test_status_cli_api_and_verify_agree_across_all_buckets(tmp_path: Path):
     assert ver["counts"]["within_tolerance"] == py_status["counts"]["within_tolerance"]
     assert ver["counts"]["unchanged"] == py_status["counts"]["unchanged"]
 
-    # Human terminal formatting also renders cleanly without crashing
-    human_status = _run_cli(tmp_path, "status", "--head", "r2", "--against", "r1").stdout
+    piped = json.loads(_run_cli(tmp_path, "status", "--head", "r2", "--against", "r1").stdout)
+    assert piped["schema_version"] == 1 and piped["data"]["counts"] == py_status["counts"]
+    import pytest
+    monkeypatch.setattr(sys.stdout, "isatty", lambda: True)
+    with pytest.raises(SystemExit) as result:
+        cli.main(["--project", str(tmp_path), "status", "--head", "r2", "--against", "r1"])
+    assert result.value.code == 0
+    human_status = capsys.readouterr().out
     assert "Modified (1):" in human_status
     assert "Added (1):" in human_status
     assert "Removed (1):" in human_status
@@ -130,7 +136,7 @@ def test_bidirectional_cli_and_http_approval_and_retire_sync(tmp_path: Path):
     _run_cli(tmp_path, "snapshot", "--json")
 
     app = create_app(tmp_path)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
     session = client.get("/api/v1/session").json()
     token = session["csrf_token"]
     assert session["project"]["capture"]["mode"] == "folder"
@@ -193,17 +199,25 @@ def test_bidirectional_cli_and_http_approval_and_retire_sync(tmp_path: Path):
     assert cli_after_retire["counts"]["removed"] == 1
 
 
-def test_sse_events_emit_state_changed_on_external_cli_write(tmp_path: Path):
+def test_sse_events_emit_state_changed_on_external_cli_write(tmp_path: Path, monkeypatch):
     run_init(tmp_path, template="folder", source_dir="captures")
     cap_dir = tmp_path / "captures"
     _make_png(cap_dir / "pages" / "home.png", (15, 25, 35))
 
     app = create_app(tmp_path)
-    client = TestClient(app)
+    client = TestClient(app, base_url="http://localhost")
 
-    # Trigger an external CLI write slightly after the SSE stream connects
+    baseline_read = threading.Event()
+
+    def fingerprint(catalog, store):
+        result = store_fingerprint(catalog, store)
+        baseline_read.set()
+        return result
+
+    monkeypatch.setattr("framediff.server.store_fingerprint", fingerprint)
+
     def external_write():
-        time.sleep(0.15)
+        assert baseline_read.wait(5)
         _run_cli(tmp_path, "snapshot", "--json")
 
     writer = threading.Thread(target=external_write, daemon=True)
@@ -227,3 +241,33 @@ def test_sse_events_emit_state_changed_on_external_cli_write(tmp_path: Path):
     assert events[1][0] == "state-changed"
     assert events[1][1]["state_version"] != events[0][1]["state_version"]
     assert events[1][1]["vh_sequence"] > events[0][1]["vh_sequence"]
+
+
+def test_http_reads_do_not_wait_for_catalog_writer(tmp_path):
+    from concurrent.futures import ThreadPoolExecutor
+
+    run_init(tmp_path, template="folder", source_dir="captures")
+    _make_png(tmp_path / "captures" / "home.png", (0, 0, 0))
+    _run_cli(tmp_path, "snapshot", "--rev", "r1", "--branch", "main", "--json")
+    _, _, _, catalog = cli.get_environment(str(tmp_path))
+    with TestClient(create_app(tmp_path), base_url="http://localhost") as client, ThreadPoolExecutor(max_workers=1) as pool:
+        with catalog.capture_index_rebuild():
+            for route in ("/api/v1/history/query/map", "/api/v1/status", "/api/v1/sync-state"):
+                response = pool.submit(client.get, route).result(timeout=3)
+                assert response.status_code == 200
+
+def test_cli_approves_selected_variant_only(tmp_path):
+    run_init(tmp_path)
+    _, config, store, catalog = cli.get_environment(str(tmp_path))
+    history = VisualHistory(store, catalog, config.project_id)
+    _make_png(tmp_path / "menu.png", (80, 90, 100))
+    history.apply(Submission(revision="initial", branch="main",
+                             subjects=[dict(key="menu", kind="screen")],
+                             observations=[dict(subject="menu", file="menu.png", variant={"locale": locale})
+                                           for locale in ("en", "fa")]), tmp_path)
+    en = json.dumps({"locale": "en", "viewport": [24, 24]})
+    fa = json.dumps({"locale": "fa", "viewport": [24, 24]})
+    selected = json.loads(_run_cli(tmp_path, "approve", "menu", "--variant", en).stdout)["data"]
+    assert len(selected["approved"]) == 1
+    assert compute_status(history, branch="main", variant=en)["items"][0]["approved"]
+    assert not compute_status(history, branch="main", variant=fa)["items"][0]["approved"]

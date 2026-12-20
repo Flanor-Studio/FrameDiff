@@ -372,7 +372,8 @@ export async function renderHistoryView(root: HTMLElement, params: URLSearchPara
     for (const [group, items] of groups) {
       const panel = element("details", "", "history-group");
       const storage = JSON.stringify(["gobs-flow", name, group]);
-      panel.open = sessionStorage.getItem(storage) !== "closed";
+      panel.open = true;
+      try { panel.open = sessionStorage.getItem(storage) !== "closed"; } catch {}
       panel.append(element("summary", group + " · " + items.length));
       const body = element("div");
       panel.append(body);
@@ -397,7 +398,7 @@ export async function renderHistoryView(root: HTMLElement, params: URLSearchPara
         }
       };
       panel.ontoggle = () => {
-        sessionStorage.setItem(storage, panel.open ? "open" : "closed");
+        try { sessionStorage.setItem(storage, panel.open ? "open" : "closed"); } catch {}
         if (panel.open && !body.hasChildNodes()) renderItems();
       };
       if (panel.open) renderItems();

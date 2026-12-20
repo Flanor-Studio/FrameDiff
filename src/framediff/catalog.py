@@ -74,16 +74,32 @@ class Catalog:
         backup_before_history(self.db_path)
         self._init_db()
 
-    def _get_connection(self) -> sqlite3.Connection:
-        conn = sqlite3.connect(str(self.db_path))
-        conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA foreign_keys = ON")
-        return conn
+    @contextmanager
+    def _get_connection(self):
+        conn = sqlite3.connect(str(self.db_path), timeout=30)
+        try:
+            conn.row_factory = sqlite3.Row
+            conn.execute("PRAGMA foreign_keys = ON")
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def _init_db(self) -> None:
         with self._get_connection() as conn:
+            deadline = time.monotonic() + 30
+            while True:
+                try:
+                    conn.execute("PRAGMA journal_mode = WAL").fetchone()
+                    break
+                except sqlite3.OperationalError as exc:
+                    # SQLite can bypass its busy handler when the first two openers both try to switch modes.
+                    if "locked" not in str(exc) or time.monotonic() >= deadline:
+                        raise
+                    time.sleep(0.05)
             conn.executescript(
                 """
+                BEGIN IMMEDIATE;
                 CREATE TABLE IF NOT EXISTS schema_version (
                     version INTEGER PRIMARY KEY
                 );
@@ -238,13 +254,14 @@ class Catalog:
                 CREATE INDEX IF NOT EXISTS idx_rev_revisions ON review_revisions(review_id);
                 """
             )
-            conn.execute("BEGIN IMMEDIATE")
             self._migrate_db(conn)
             conn.execute(_EVENT_UPDATE_TRIGGER)
 
     def _migrate_db(self, conn: sqlite3.Connection) -> None:
         """Apply versioned schema migrations for pre-existing databases."""
         row = conn.execute("SELECT MAX(version) as v FROM schema_version").fetchone()
+        from framediff.history_schema import reject_newer_schema
+        reject_newer_schema(row["v"] if row else None)
         current_version = row["v"] if row and row["v"] is not None else 1
 
         def get_columns(table_name: str) -> set[str]:
@@ -326,6 +343,11 @@ class Catalog:
             from framediff.history_schema import migrate_history_annotations
 
             migrate_history_annotations(conn)
+
+        if current_version < 9 and conn.execute("SELECT 1 FROM schema_version WHERE version=8").fetchone():
+            from framediff.history_schema import migrate_subject_search
+
+            migrate_subject_search(conn, rebuild=current_version >= 6)
 
     def register_capture_index(
         self, manifest: CaptureManifest, events: list[GameplayEvent], artifacts: list[Artifact],
@@ -534,7 +556,7 @@ class Catalog:
                 coalesce(json_extract(c.manifest_json,'$.resolution[0]'),v.width) || 'x' ||
                 coalesce(json_extract(c.manifest_json,'$.resolution[1]'),v.height) = ? OR
                 EXISTS (SELECT 1 FROM events e WHERE e.capture_id=c.capture_id AND
-                    instr(fold(e.event || ' ' || coalesce(e.data_json,'') || ' ' || coalesce(e.extra_json,'')), ?)))""")
+                    instr(fold(coalesce(e.event,'') || ' ' || coalesce(e.data_json,'') || ' ' || coalesce(e.extra_json,'')), ?)))""")
             term = query.strip().casefold()
             values.extend((term, term.replace("×", "x").replace(" ", ""), term))
         source = " FROM captures c LEFT JOIN artifacts v ON v.id=c.capture_id || '_video' WHERE " + " AND ".join(filters)
@@ -927,7 +949,14 @@ class Catalog:
     ) -> ReviewRecord:
         """Save a new review or append a revision to an existing review."""
         now_iso = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # Validate before writing: a committed invalid row would make every later get_review/list_reviews fail.
+        ReviewRecord(
+            id=review_id, target_type=target_type, target_id=target_id, reviewer=reviewer, decision=decision,
+            observations=observations, hypotheses=hypotheses, limitations=limitations,
+            created_at=now_iso, updated_at=now_iso,
+        )
         with self._get_connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute("SELECT created_at FROM reviews WHERE id = ?", (review_id,)).fetchone()
             if existing:
                 conn.execute(
@@ -988,47 +1017,54 @@ class Catalog:
                 ),
             )
 
-        return self.get_review(review_id)  # type: ignore
+            saved = self._read_review(conn, review_id)
+            assert saved is not None
+            return saved
 
     def get_review(self, review_id: str) -> Optional[ReviewRecord]:
         """Fetch a review record with all its historical revisions."""
         with self._get_connection() as conn:
-            row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
-            if not row:
-                return None
+            conn.execute("BEGIN")
+            return self._read_review(conn, review_id)
 
-            rev_rows = conn.execute(
-                "SELECT * FROM review_revisions WHERE review_id = ? ORDER BY revision_id ASC",
-                (review_id,),
-            ).fetchall()
+    @staticmethod
+    def _read_review(conn, review_id):
+        row = conn.execute("SELECT * FROM reviews WHERE id = ?", (review_id,)).fetchone()
+        if not row:
+            return None
 
-            revisions = [
-                ReviewRevision(
-                    revision_id=r["revision_id"],
-                    review_id=r["review_id"],
-                    reviewer=r["reviewer"],
-                    decision=r["decision"],
-                    observations=r["observations"],
-                    hypotheses=r["hypotheses"],
-                    limitations=r["limitations"],
-                    timestamp=r["timestamp"],
-                )
-                for r in rev_rows
-            ]
+        rev_rows = conn.execute(
+            "SELECT * FROM review_revisions WHERE review_id = ? ORDER BY revision_id ASC",
+            (review_id,),
+        ).fetchall()
 
-            return ReviewRecord(
-                id=row["id"],
-                target_type=row["target_type"],
-                target_id=row["target_id"],
-                reviewer=row["reviewer"],
-                decision=row["decision"],
-                observations=row["observations"],
-                hypotheses=row["hypotheses"],
-                limitations=row["limitations"],
-                created_at=row["created_at"],
-                updated_at=row["updated_at"],
-                revisions=revisions,
+        revisions = [
+            ReviewRevision(
+                revision_id=r["revision_id"],
+                review_id=r["review_id"],
+                reviewer=r["reviewer"],
+                decision=r["decision"],
+                observations=r["observations"],
+                hypotheses=r["hypotheses"],
+                limitations=r["limitations"],
+                timestamp=r["timestamp"],
             )
+            for r in rev_rows
+        ]
+
+        return ReviewRecord(
+            id=row["id"],
+            target_type=row["target_type"],
+            target_id=row["target_id"],
+            reviewer=row["reviewer"],
+            decision=row["decision"],
+            observations=row["observations"],
+            hypotheses=row["hypotheses"],
+            limitations=row["limitations"],
+            created_at=row["created_at"],
+            updated_at=row["updated_at"],
+            revisions=revisions,
+        )
 
     # Revisions record save order when multiple reviews share a timestamp.
     _REVIEW_ORDER = """

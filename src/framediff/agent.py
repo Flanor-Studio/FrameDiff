@@ -8,14 +8,15 @@ def serve(reader):
     try:
         from mcp.server.fastmcp import FastMCP, Image
     except ImportError as exc:
-        raise ValueError("Install 'mcp>=1.9,<2' in the FrameDiff environment to use stdio MCP") from exc
+        raise ValueError("Install 'framediff[mcp]' in the FrameDiff environment to use stdio MCP") from exc
 
     server = FastMCP("FrameDiff")
 
     @server.tool()
-    def status(against: str | None = None, head: str | None = None, variant: dict | None = None):
+    def status(against: str | None = None, head: str | None = None, variant: dict | None = None,
+               branch: str | None = None):
         """Return Git-like visual status (added, modified, removed, missing, within_tolerance, unchanged)."""
-        return compute_status(reader._history, head=head, against=against, variant=variant)
+        return compute_status(reader._history, head=head, against=against, variant=variant, branch=branch)
 
     @server.tool()
     def changes(head: str | None = None, cursor: str | None = None):
@@ -43,9 +44,9 @@ def serve(reader):
         return verify(reader, against, head, variant)
 
     @server.tool()
-    def preview(subject: str, rev: str | None = None, observation: str | None = None):
+    def preview(subject: str, rev: str | None = None, observation: str | None = None, variant: dict | None = None):
         """Fetch a bounded PNG only when visual inspection is needed."""
-        evidence = reader.evidence(subject, rev=rev, observation=observation, format="preview")
+        evidence = reader.evidence(subject, rev=rev, observation=observation, variant=variant, format="preview")
         if not evidence["artifacts"]:
             raise ValueError(evidence.get("artifact_errors") or "No preview available")
         return Image(data=reader.artifact_bytes(evidence["artifacts"][0]["id"]), format="png")

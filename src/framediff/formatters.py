@@ -268,7 +268,8 @@ def format_diff(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
             st = item.get("status", "unknown")
             paint = p.yellow if st == "changed" else (p.green if st in ("new", "added") else p.dim)
             label = item.get("label") or item.get("key") or item.get("subject")
-            lines.append(f"  {paint(st.upper()):<12} {label}")
+            padded = st.upper().ljust(12)
+            lines.append(f"  {paint(padded)} {label}")
         return "\n".join(lines)
 
     subject = data.get("subject") or "subject"

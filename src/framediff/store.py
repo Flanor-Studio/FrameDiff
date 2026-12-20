@@ -23,6 +23,7 @@ from framediff.contracts import (
     GameplayEvent,
     ProjectConfig,
 )
+from framediff.history_media import sync_dir
 from framediff.media import compute_file_hash
 
 
@@ -42,7 +43,7 @@ def find_config_file(root: Path) -> Optional[Path]:
     return None
 
 
-def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+def _write_json_atomic(path: Path, data: Dict[str, Any], *, replace: bool = True) -> None:
     """Atomically write JSON data to path using a sibling temporary file."""
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
@@ -53,7 +54,31 @@ def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
             stream.write("\n")
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(tmp_path, path)
+        if replace:
+            os.replace(tmp_path, path)
+        else:
+            os.link(tmp_path, path)
+        sync_dir(path.parent)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+
+
+def _check_path_component(value: str, kind: str) -> None:
+    """Reject IDs/names that could escape their parent directory when joined as a path."""
+    if not re.fullmatch(r"[A-Za-z0-9_.-]+", value or "") or value in (".", "..") or value.endswith("."):
+        raise ValueError(f"Invalid {kind}: {value!r}")
+
+
+def _copy_file_atomic(src: Path, dst: Path) -> None:
+    """Copy src to dst via a fsynced sibling temp file so readers never see a partial file."""
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
+    os.close(fd)
+    tmp_path = Path(tmp_name)
+    try:
+        shutil.copy2(src, tmp_path)
+        with open(tmp_path, "rb") as stream:
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, dst)
     except Exception:
         tmp_path.unlink(missing_ok=True)
         raise
@@ -63,57 +88,41 @@ def migrate_legacy_config(
     root: Path,
     *,
     defaults: Optional[Dict[str, Any]] = None,
-    force: bool = False,
+    capture_override: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
-    """Safely migrate legacy observer config files to framediff.json.
-
-    Preserves all existing user keys (including unknown/custom keys) and only
-    removes the legacy file after framediff.json is atomically written and
-    validated.
-    """
+    """Publish one validated primary config before removing its legacy source."""
     resolved = Path(root).resolve()
     primary = resolved / PRIMARY_CONFIG_FILENAME
 
-    if primary.is_file() and not force:
-        with open(primary, "r", encoding="utf-8") as f:
-            existing = json.load(f)
-        return {"path": primary, "migrated_from": None, "config": existing}
+    if not primary.is_file():
+        for legacy_name in LEGACY_CONFIG_FILENAMES:
+            legacy_path = resolved / legacy_name
+            try:
+                legacy_data = json.loads(legacy_path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                continue
+            if not isinstance(legacy_data, dict):
+                raise ValueError(f"Legacy config {legacy_name} must contain a JSON object")
 
-    for legacy_name in LEGACY_CONFIG_FILENAMES:
-        legacy_path = resolved / legacy_name
-        if not legacy_path.is_file():
-            continue
-        with open(legacy_path, "r", encoding="utf-8") as f:
-            legacy_data = json.load(f)
-        if not isinstance(legacy_data, dict):
-            raise ValueError(f"Legacy config {legacy_name} must contain a JSON object")
-
-        merged: Dict[str, Any] = {}
-        if defaults:
-            for key, value in defaults.items():
-                if key not in legacy_data:
-                    merged[key] = value
-        merged.update(legacy_data)
-        merged.setdefault("schema_version", 1)
-        merged.setdefault("project_id", resolved.name)
-
-        # Validate before writing
-        ProjectConfig.model_validate(merged)
-
-        _write_json_atomic(primary, merged)
-        # Re-read and verify clean parse before deleting legacy file
-        with open(primary, "r", encoding="utf-8") as f:
-            verified = json.load(f)
-        ProjectConfig.model_validate(verified)
-
-        legacy_path.unlink()
-        return {"path": primary, "migrated_from": legacy_name, "config": verified}
+            merged = {**(defaults or {}), **legacy_data}
+            merged.setdefault("schema_version", 1)
+            merged.setdefault("project_id", resolved.name)
+            if capture_override is not None:
+                merged["capture"] = capture_override
+            ProjectConfig.model_validate(merged)
+            try:
+                _write_json_atomic(primary, merged, replace=False)
+            except FileExistsError:
+                if primary.is_file():
+                    break
+                raise
+            legacy_path.unlink(missing_ok=True)
+            sync_dir(resolved)
+            return {"path": primary, "migrated_from": legacy_name, "config": merged}
 
     if primary.is_file():
-        with open(primary, "r", encoding="utf-8") as f:
-            existing = json.load(f)
+        existing = json.loads(primary.read_text(encoding="utf-8"))
         return {"path": primary, "migrated_from": None, "config": existing}
-
     return {"path": None, "migrated_from": None, "config": None}
 
 
@@ -121,7 +130,7 @@ def find_project_root(start_dir: Optional[Path] = None) -> Path:
     """Find the project root by locating framediff.json, legacy configs, .framediff, or .git."""
     current = (start_dir or Path.cwd()).resolve()
     for parent in [current, *current.parents]:
-        for cfg in CONFIG_FILENAMES:
+        for cfg in (*CONFIG_FILENAMES, PRIMARY_CONFIG_FILENAME):
             if (parent / cfg).exists():
                 return parent
         if any((parent / name).is_dir() for name in (DEFAULT_ARTIFACT_DIR, LEGACY_ARTIFACT_DIR)):
@@ -137,16 +146,19 @@ def load_project_config(project_dir: Optional[Path] = None) -> ProjectConfig:
     artifact_dir = DEFAULT_ARTIFACT_DIR
     if not (root / artifact_dir).exists() and (root / LEGACY_ARTIFACT_DIR).is_dir():
         artifact_dir = LEGACY_ARTIFACT_DIR
-    for cfg in CONFIG_FILENAMES:
+    # A concurrent migration can publish framediff.json while these files are being checked.
+    for cfg in (*CONFIG_FILENAMES, PRIMARY_CONFIG_FILENAME):
         cfg_file = root / cfg
-        if cfg_file.is_file():
-            try:
-                with open(cfg_file, "r", encoding="utf-8") as f:
-                    data = json.load(f)
-                data.setdefault("artifact_dir", artifact_dir)
-                return ProjectConfig.model_validate(data)
-            except Exception:
-                pass
+        try:
+            data = json.loads(cfg_file.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            if cfg_file.is_symlink():
+                raise
+            continue
+        if not isinstance(data, dict):
+            raise ValueError(f"{cfg_file} must contain a JSON object")
+        data.setdefault("artifact_dir", artifact_dir)
+        return ProjectConfig.model_validate(data)
     return ProjectConfig(project_id=root.name, artifact_dir=artifact_dir)
 
 
@@ -161,7 +173,7 @@ class ArtifactStore:
             cfg = load_project_config(root)
             artifact_dir_path = Path(cfg.artifact_dir)
             if artifact_dir_path.is_absolute():
-                self.base_dir = artifact_dir_path
+                self.base_dir = artifact_dir_path.resolve()
             else:
                 self.base_dir = (root / artifact_dir_path).resolve()
 
@@ -176,11 +188,7 @@ class ArtifactStore:
 
     def get_capture_dir(self, capture_id: str) -> Path:
         """Return the path of a single capture directory."""
-        if (
-            not re.fullmatch(r"[A-Za-z0-9_.-]+", capture_id)
-            or capture_id in (".", "..") or capture_id.endswith(".")
-        ):
-            raise ValueError(f"Invalid capture ID: {capture_id!r}")
+        _check_path_component(capture_id, "capture ID")
         path = self.captures_dir / capture_id
         if path.is_symlink():
             raise ValueError(f"Capture directory cannot be a symbolic link: {capture_id!r}")
@@ -213,8 +221,7 @@ class ArtifactStore:
             "published_at": datetime.datetime.now(datetime.timezone.utc).isoformat(),
             "files": file_hashes,
         }
-        with open(complete_file, "w", encoding="utf-8") as f:
-            json.dump(record, f, indent=2)
+        _write_json_atomic(complete_file, record)
         return complete_file
 
     def load_completion(self, capture_id: str) -> Optional[Dict[str, Any]]:
@@ -262,7 +269,7 @@ class ArtifactStore:
     def make_capture_immutable(self, capture_dir: Path) -> None:
         """Mark capture input files read-only to ensure immutability after publication."""
         for entry in capture_dir.iterdir():
-            if entry.is_file():
+            if not entry.is_symlink() and entry.is_file():
                 try:
                     os.chmod(entry, 0o444)
                 except Exception:
@@ -275,14 +282,20 @@ class ArtifactStore:
         content_path: Optional[Path] = None,
     ) -> Artifact:
         """Save a derived artifact into derived/<artifact-id>/ with its local artifact.json manifest."""
+        _check_path_component(artifact.id, "artifact ID")
         art_dir = self.get_derived_dir(capture_id) / artifact.id
+        if art_dir.is_symlink():
+            raise ValueError(f"Artifact directory cannot be a symbolic link: {artifact.id!r}")
         art_dir.mkdir(parents=True, exist_ok=True)
 
         file_name = Path(artifact.path).name
+        _check_path_component(file_name, "artifact file name")
         dst_content = art_dir / file_name
+        if dst_content.is_symlink():
+            raise ValueError(f"Artifact content cannot be a symbolic link: {file_name!r}")
 
         if content_path and content_path.resolve() != dst_content.resolve():
-            shutil.copy2(content_path, dst_content)
+            _copy_file_atomic(content_path, dst_content)
 
         content_hash = artifact.content_hash or compute_file_hash(dst_content)
 
@@ -294,9 +307,7 @@ class ArtifactStore:
         if rel_artifact.derivation_version is None:
             rel_artifact.derivation_version = DERIVATION_VERSION
 
-        manifest_file = art_dir / "artifact.json"
-        with open(manifest_file, "w", encoding="utf-8") as f:
-            f.write(rel_artifact.model_dump_json(indent=2))
+        _write_json_atomic(art_dir / "artifact.json", json.loads(rel_artifact.model_dump_json()))
 
         # Return artifact pointing to absolute path on disk
         result = artifact.model_copy()
@@ -337,6 +348,9 @@ class ArtifactStore:
         (stage / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
         names = ["manifest.json", "video.mp4"]
         names.extend(name for name in ("events.jsonl", "runtime.json") if (stage / name).is_file())
+        for name in names:
+            with (stage / name).open("rb") as stream:
+                os.fsync(stream.fileno())
         hashes = {name: compute_file_hash(stage / name) for name in names}
         self.write_completion(stage, hashes)
         self.make_capture_immutable(stage)
@@ -349,6 +363,7 @@ class ArtifactStore:
             if destination.exists():
                 raise FileExistsError(f"Capture directory already exists: {destination}") from exc
             raise
+        sync_dir(destination.parent)
         return hashes
 
     def load_manifest(self, capture_id: str) -> Optional[CaptureManifest]:

@@ -3,9 +3,9 @@
 from __future__ import annotations
 
 from collections import Counter
-from contextlib import closing
 import json
 import os
+import subprocess
 from pathlib import Path
 from typing import Any, Dict, Iterable, List, Optional, Sequence
 from urllib.parse import urlencode
@@ -32,12 +32,16 @@ STATUS_BUCKETS = (
 
 def store_fingerprint(catalog, store) -> Dict[str, Any]:
     """Return a fast deterministic state fingerprint for SSE live sync & cache invalidation."""
-    with closing(catalog._get_connection()) as conn:
+    with catalog._get_connection() as conn:
+        conn.execute("BEGIN")
         vh_seq = conn.execute("SELECT coalesce(max(sequence), 0) FROM vh_records").fetchone()[0]
         cap_count = conn.execute("SELECT count(*) FROM captures").fetchone()[0]
         op_seq = conn.execute("SELECT coalesce(max(rowid), 0) FROM operations").fetchone()[0]
     replay_path = Path(store.base_dir) / "replay.json"
-    replay_mtime = replay_path.stat().st_mtime_ns if replay_path.is_file() else 0
+    try:
+        replay_mtime = replay_path.stat().st_mtime_ns if replay_path.is_file() else 0
+    except FileNotFoundError:
+        replay_mtime = 0
     state_version = f"{vh_seq}:{cap_count}:{op_seq}:{replay_mtime}"
     return {
         "state_version": state_version,
@@ -87,6 +91,7 @@ def _select_active_branch(conn, project: str, head_rev: str, requested_branch: O
         ).fetchone()
         if row:
             return requested_branch
+        raise ValueError(f"Unknown review branch {requested_branch!r}")
     if ctx_branch:
         return ctx_branch
     rows = conn.execute(
@@ -135,12 +140,14 @@ def _clip_metrics(history: VisualHistory, before: Optional[Dict[str, Any]], afte
                         after["id"],
                         event=after["event"],
                         occurrence=after.get("occurrence") or 0,
+                        before_occurrence=before.get("occurrence") or 0,
                     )
                     if motion.get("onset_delta_ms") is not None:
                         metrics["onset_delta_ms"] = motion["onset_delta_ms"]
                     metrics["motion_status"] = motion.get("status")
-                except Exception:
-                    pass
+                except (ValueError, OSError, RuntimeError, subprocess.SubprocessError) as exc:
+                    metrics["motion_status"] = "unavailable"
+                    metrics["motion_error"] = str(exc)
     return metrics
 
 
@@ -185,7 +192,7 @@ def compute_status(
     vkey_filter = variant_key(norm_variant) if norm_variant is not None else None
     fp = store_fingerprint(history.catalog, history.store)
 
-    with closing(history.catalog._get_connection()) as conn:
+    with history.catalog._get_connection() as conn:
         conn.execute("BEGIN")
         project = history.project
         proj_row = conn.execute("SELECT id FROM vh_projects WHERE project=?", (project,)).fetchone()
@@ -210,10 +217,7 @@ def compute_status(
 
         branch_view: Optional[BranchView] = None
         if active_branch:
-            try:
-                branch_view = BranchView(conn, project, active_branch, revision=head_rev)
-            except ValueError:
-                branch_view = None
+            branch_view = BranchView(conn, project, active_branch, revision=head_rev)
 
         baseline_rev: Optional[str] = None
         baseline_label: Optional[str] = None
@@ -528,7 +532,9 @@ def _classify_active_subject(
                 "regions": (pixels.get("regions") or {}).get("items", [])[:5],
                 "diff_url": (pixels.get("visuals") or {}).get("diff"),
             }
-            if policy and pixels.get("within_tolerance"):
+            if not policy and pixels.get("changed_pixels") == 0:
+                item_status = "unchanged"
+            elif policy and pixels.get("within_tolerance"):
                 item_status = "within_tolerance"
                 reason = "Within active pixel comparison policy."
             elif pixels.get("status") not in ("compared",):
@@ -591,23 +597,26 @@ def _ensure_branch_at_head(history: VisualHistory, branch: str, head_rev: str) -
     if target_branch == head_rev:
         target_branch = "local" if head_rev != "local" else "main"
 
-    with closing(history.catalog._get_connection()) as conn:
-        row = conn.execute(
-            "SELECT kind, rev FROM vh_refs WHERE project=? AND name=?",
-            (history.project, target_branch),
-        ).fetchone()
-        if row:
-            if row["kind"] == "branch" and row["rev"] == head_rev:
-                return target_branch
-            if row["kind"] != "branch":
-                target_branch = f"branch-{target_branch}"
-            else:
+    with history.catalog._get_connection() as conn:
+        while True:
+            row = conn.execute(
+                "SELECT rev FROM vh_refs WHERE project=? AND name=? AND kind='branch'",
+                (history.project, target_branch),
+            ).fetchone()
+            if row:
+                if row["rev"] == head_rev:
+                    return target_branch
                 revisions = {
                     r[0]: json.loads(r[1])
                     for r in conn.execute("SELECT rev, data FROM vh_revisions WHERE project=?", (history.project,))
                 }
                 if row["rev"] not in ancestors(revisions, [head_rev]):
                     return target_branch
+                break
+            if not conn.execute("SELECT 1 FROM vh_refs WHERE project=? AND name=?",
+                                (history.project, target_branch)).fetchone():
+                break
+            target_branch = f"branch-{target_branch}"
 
     history.apply(Submission(revision=head_rev, branch=target_branch), history.store.base_dir)
     return target_branch
@@ -620,6 +629,7 @@ def approve_subjects(
     approve_all: bool = False,
     head: Optional[str] = None,
     branch: Optional[str] = None,
+    variant: Any = None,
     reviewer: Optional[str] = None,
     reason: str = "Approved via FrameDiff",
 ) -> Dict[str, Any]:
@@ -630,13 +640,12 @@ def approve_subjects(
     reviewer_name = (reviewer or os.environ.get("USER") or os.environ.get("USERNAME") or "local").strip() or "local"
     reason_text = (reason or "Approved via FrameDiff").strip() or "Approved via FrameDiff"
 
-    current_status = compute_status(history, head=head, branch=branch)
+    current_status = compute_status(history, head=head, branch=branch, variant=variant)
     head_rev = current_status["revision"]
     if not head_rev:
         raise ValueError("No indexed visual history to approve.")
 
     target_branch = branch or current_status["branch"] or "local"
-    target_branch = _ensure_branch_at_head(history, target_branch, head_rev)
 
     if approve_all:
         targets = [
@@ -654,9 +663,13 @@ def approve_subjects(
             if not match:
                 raise ValueError(f"Unknown subject {name!r} at revision {head_rev}")
             if not match.get("head"):
+                if (match.get("reason") or "").startswith("Select a variant"):
+                    raise ValueError(match["reason"])
                 raise ValueError(f"Subject {name!r} has no observation at revision {head_rev} to approve")
             targets.append(match)
 
+    if targets:
+        target_branch = _ensure_branch_at_head(history, target_branch, head_rev)
     approved_decisions: List[Dict[str, Any]] = []
     skipped: List[str] = []
 
@@ -664,7 +677,7 @@ def approve_subjects(
         obs_id = item["head"]["id"]
         sid = item["subject"]
         vkey = item["head"]["variant_key"]
-        with closing(history.catalog._get_connection()) as conn:
+        with history.catalog._get_connection() as conn:
             conn.execute("BEGIN")
             view = BranchView(conn, history.project, target_branch)
             current_ref = view.reference(sid, vkey)
@@ -693,7 +706,7 @@ def approve_subjects(
             }
         )
 
-    refreshed = compute_status(history, head=head_rev, branch=target_branch)
+    refreshed = compute_status(history, head=head_rev, branch=target_branch, variant=variant)
     return {
         "revision": head_rev,
         "branch": target_branch,
@@ -719,7 +732,7 @@ def retire_subject(
     if not head_rev:
         raise ValueError("No indexed visual history to retire from.")
 
-    with closing(history.catalog._get_connection()) as conn:
+    with history.catalog._get_connection() as conn:
         subjects = subjects_at(conn, history.project, head_rev)
         target = lookup(subjects, subject_key)
 

@@ -9,6 +9,8 @@ from uuid import uuid4
 
 from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageStat
 
+from .media import get_decoder_version
+
 from .history_media import digest, packed, variant_key
 
 
@@ -136,7 +138,7 @@ def _repeat_variation(history, conn, obs, subject, image, mask, tolerance, compa
                 max_changed_ratio=max(ratios, default=None), **({"observations": samples} if links else {}))
 
 
-def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=False, *, diagnostics=True, regions=False):
+def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=None, *, diagnostics=True, regions=False):
     """Compare original frames in a shared native coordinate space."""
     if not baseline or not candidate:
         return {"status": "missing_evidence"}
@@ -146,6 +148,10 @@ def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=F
                 "baseline_viewport": [baseline["media"][axis] for axis in ("width", "height")]}
     if baseline["variant_key"] != candidate["variant_key"]:
         return {"status": "incompatible_variants"}
+    if crop is None:
+        if baseline.get("region") != candidate.get("region"):
+            return {"status": "incompatible_regions"}
+        crop = bool(candidate.get("region"))
     if crop and (not candidate.get("region") or baseline.get("region") != candidate["region"]):
         return {"status": "incompatible_regions"}
     x, y, w, h = candidate["region"] if crop else [0, 0, *size]
@@ -164,7 +170,7 @@ def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=F
         return {"status": "fully_masked", "policy": policy}
     try:
         old, new = (_frame(history, item, crop) for item in (baseline, candidate))
-    except (ValueError, OSError) as exc:
+    except (ValueError, OSError, RuntimeError) as exc:
         return {"status": "unavailable", "reason": str(exc)}
     if old.size != (w, h) or new.size != (w, h):
         return {"status": "incompatible_viewports", "baseline_viewport": list(old.size),
@@ -180,7 +186,8 @@ def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=F
     result["global_luminance_ssim"] = luminance_similarity(old, new, mask)
     positions = [[o["media"]["sha256"], o.get("frame", {}).get("identity", {}).get("ordinal", 0)]
                  for o in (baseline, candidate)]
-    key = ["pixel-comparison-v1", Image.__version__, positions, [x, y, w, h], masks, tolerance]
+    decoder = get_decoder_version() if "frame" in baseline or "frame" in candidate else None
+    key = ["pixel-comparison-v3", Image.__version__, decoder, positions, [x, y, w, h], masks, tolerance]
     overlay = _save_visual(history, key, "overlay", Image.blend(old, new, 0.5))
     diff_image = delta.point(lambda v: 0 if v <= tolerance else max(48, v))
     diff = _save_visual(history, key, "diff", diff_image)
@@ -201,13 +208,25 @@ def compare_pixels(history, conn, revision, subject, baseline, candidate, crop=F
                            for side, item, frame in (("baseline", baseline, old), ("candidate", candidate, new))})
 
 
-def compare_with_pixels(history, subject, head, *, crop=False, regions=False, **kwargs):
+def compare_with_pixels(history, subject, head, *, crop=None, regions=False, **kwargs):
     from .history_compare import compare_revisions
 
     result = compare_revisions(history, subject, head, **kwargs)
     candidate = (result.get("head") or {}).get("exact")
     baseline = (result.get("base") or {}).get("exact")
     if candidate and baseline and "end_ms" not in baseline and "end_ms" not in candidate:
+        if result["status"] == "incompatible":
+            if any(candidate["media"][axis] != baseline["media"][axis] for axis in ("width", "height")):
+                result["pixels"] = {
+                    "status": "incompatible_viewports",
+                    "candidate_viewport": [candidate["media"][axis] for axis in ("width", "height")],
+                    "baseline_viewport": [baseline["media"][axis] for axis in ("width", "height")],
+                }
+            elif candidate["variant_key"] != baseline["variant_key"]:
+                result["pixels"] = {"status": "incompatible_variants"}
+            else:
+                result["pixels"] = {"status": "incompatible_regions"}
+            return result
         with history.catalog._get_connection() as conn:
             conn.execute("BEGIN")
             result["pixels"] = compare_pixels(history, conn, result["head"]["revision"],

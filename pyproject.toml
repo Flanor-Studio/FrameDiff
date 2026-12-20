@@ -1,10 +1,10 @@
 [build-system]
-requires = ["hatchling"]
+requires = ["hatchling>=1.27"]
 build-backend = "hatchling.build"
 
 [project]
 name = "framediff"
-version = "0.4.0"
+version = "0.4.1"
 description = "A reliable toolkit for agents to capture, locate, inspect, and compare game evidence."
 readme = "README.md"
 license = "Apache-2.0"
@@ -13,6 +13,7 @@ requires-python = ">=3.10"
 dependencies = [
     "pydantic>=2.0",
     "pillow>=10.0",
+    "packaging>=23.0",
 ]
 
 [project.optional-dependencies]
@@ -23,8 +24,9 @@ dev = [
 ui = [
     "fastapi>=0.100.0",
     "uvicorn>=0.23.0",
-    "starlette",
+    "starlette>=1.7.0",
 ]
+mcp = ["mcp>=1.9,<2"]
 web = [
     "playwright>=1.45.0",
 ]

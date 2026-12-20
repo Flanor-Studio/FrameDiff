@@ -353,3 +353,48 @@ def test_web_capture_end_to_end_mocked_playwright(tmp_path: Path, monkeypatch):
     replay = json.loads((store.base_dir / "replay.json").read_text(encoding="utf-8"))
     assert replay["start"] == "home"
     assert len(replay["views"]) == 3
+
+def test_init_preserves_capture_settings_and_force_migrates_legacy(tmp_path):
+    legacy = tmp_path / "observer.json"
+    old = {"project_id": "custom", "capture": {"mode": "web", "viewport": [901, 501], "steps": []}}
+    legacy.write_text(json.dumps(old))
+    with pytest.raises(ValueError, match="--force"):
+        run_init(tmp_path, url="http://localhost:4321")
+    assert json.loads(legacy.read_text()) == old
+    assert not (tmp_path / "framediff.json").exists()
+
+    result = run_init(tmp_path, template="folder", source_dir="manual", force=True, create_dir=True)
+    assert result["migrated_from"] == "observer.json"
+    primary = tmp_path / "framediff.json"
+    expected = json.loads(primary.read_text())
+    assert expected["project_id"] == "custom"
+    assert expected["capture"] == {"mode": "folder", "source_dir": "manual"}
+    with pytest.raises(ValueError, match="--force"):
+        run_init(tmp_path, template="desktop")
+    assert json.loads(primary.read_text()) == expected
+
+
+def test_init_validation_and_confinement(tmp_path):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "package.json").write_text('{"dependencies":true,"devDependencies":[1]}')
+    assert detect_project_type(project)["mode"] == "folder"
+    with pytest.raises(ValueError, match="Unknown capture template"):
+        run_init(project, template="adapter")
+    with pytest.raises(ValueError, match="source_dir"):
+        run_init(project, source_dir="../other", create_dir=True)
+    assert not (project / "framediff.json").exists()
+    storage = project / ".framediff"
+    storage.mkdir()
+    ignored = tmp_path / "outside"
+    (storage / ".gitignore").symlink_to(ignored)
+    run_init(project)
+    assert not ignored.exists()
+    primary = project / "framediff.json"
+    primary.write_text('{"artifact_dir":"../other"}')
+    with pytest.raises(ValueError, match="artifact_dir"):
+        run_init(project)
+    assert not (tmp_path / "other").exists()
+    primary.write_text("{bad json")
+    with pytest.raises(json.JSONDecodeError):
+        load_project_config(project)

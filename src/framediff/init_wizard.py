@@ -11,10 +11,9 @@ from framediff.contracts import DEFAULT_ARTIFACT_DIR, ProjectConfig
 from framediff.store import (
     ArtifactStore,
     LEGACY_ARTIFACT_DIR,
-    LEGACY_CONFIG_FILENAMES,
     PRIMARY_CONFIG_FILENAME,
     _write_json_atomic,
-    load_project_config,
+    find_config_file,
     migrate_legacy_config,
 )
 
@@ -31,8 +30,9 @@ def detect_project_type(root: Path) -> Dict[str, Any]:
             pkg = {}
         deps: Dict[str, Any] = {}
         if isinstance(pkg, dict):
-            deps.update(pkg.get("dependencies") or {})
-            deps.update(pkg.get("devDependencies") or {})
+            for field in ("dependencies", "devDependencies"):
+                if isinstance(pkg.get(field), dict):
+                    deps.update(pkg[field])
             scripts = pkg.get("scripts") or {}
         else:
             scripts = {}
@@ -214,6 +214,8 @@ def run_init(
     else:
         mode = detected["mode"]
 
+    if mode not in ("web", "folder", "desktop"):
+        raise ValueError(f"Unknown capture template: {mode!r}")
     capture_block = _build_capture_block(mode, url=url, source_dir=source_dir, detected=detected)
 
     # Respect existing artifact_dir if already configured or legacy .game-observer exists
@@ -229,69 +231,65 @@ def run_init(
     }
 
     primary_path = resolved / PRIMARY_CONFIG_FILENAME
-    has_legacy = any((resolved / name).is_file() for name in LEGACY_CONFIG_FILENAMES)
-    migrated_from: Optional[str] = None
-    created = False
+    active_path = find_config_file(resolved)
+    existing = {}
+    if active_path is not None:
+        try:
+            existing = json.loads(active_path.read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            # Another process migrated the legacy file after discovery.
+            if active_path == primary_path:
+                raise
+            existing = json.loads(primary_path.read_text(encoding="utf-8"))
+            active_path = primary_path
+        if not isinstance(existing, dict):
+            raise ValueError(f"{active_path} must contain a JSON object")
+    if explicit_capture_override and not force and existing.get("capture") is not None:
+        raise ValueError("Capture settings already exist. Use --force to replace them.")
 
-    if not primary_path.is_file() and has_legacy:
-        migration = migrate_legacy_config(resolved, defaults=defaults)
+    data = {**defaults, **existing}
+    if force or data.get("capture") is None:
+        data["capture"] = capture_block
+    config = ProjectConfig.model_validate(data)
+    art_dir_path = (resolved / config.artifact_dir).resolve()
+    if not art_dir_path.is_relative_to(resolved):
+        raise ValueError("artifact_dir must stay inside the project root")
+    for name in ("captures", "staging", "catalog.db"):
+        if not (art_dir_path / name).resolve().is_relative_to(art_dir_path):
+            raise ValueError(f"{name} must stay inside artifact_dir")
+    effective_capture = config.capture.model_dump(exclude_none=True) if config.capture else capture_block
+    effective_mode = effective_capture.get("mode", mode)
+    source_path = None
+    if effective_mode == "folder" and effective_capture.get("source_dir"):
+        source_path = (resolved / effective_capture["source_dir"]).resolve()
+        if not source_path.is_relative_to(resolved):
+            raise ValueError("capture.source_dir must stay inside the project root")
+
+    migrated_from = None
+    created = active_path is None or force
+    if active_path is not None and active_path != primary_path:
+        migration = migrate_legacy_config(
+            resolved, defaults=defaults, capture_override=capture_block if force or existing.get("capture") is None else None,
+        )
         migrated_from = migration["migrated_from"]
-        merged = dict(migration["config"] or {})
-        if explicit_capture_override:
-            merged["capture"] = capture_block
-            ProjectConfig.model_validate(merged)
-            _write_json_atomic(primary_path, merged)
-        created = False
-    elif primary_path.is_file() and not force:
-        existing = json.loads(primary_path.read_text(encoding="utf-8"))
-        if explicit_capture_override:
-            existing["capture"] = capture_block
-            ProjectConfig.model_validate(existing)
-            _write_json_atomic(primary_path, existing)
-        elif "capture" not in existing:
-            existing["capture"] = capture_block
-            ProjectConfig.model_validate(existing)
-            _write_json_atomic(primary_path, existing)
-        created = False
-    else:
-        data = dict(defaults)
-        if primary_path.is_file():
-            try:
-                old = json.loads(primary_path.read_text(encoding="utf-8"))
-                if isinstance(old, dict):
-                    data = {**old, **defaults}
-                    data["project_id"] = old.get("project_id", resolved.name)
-                    data["artifact_dir"] = old.get("artifact_dir", artifact_dir)
-            except Exception:
-                pass
-        elif has_legacy:
-            migration = migrate_legacy_config(resolved, defaults=defaults, force=True)
-            migrated_from = migration["migrated_from"]
-            old = migration["config"] or {}
-            data = {**old, "capture": capture_block}
-        ProjectConfig.model_validate(data)
-        _write_json_atomic(primary_path, data)
-        created = True
-
-    config = load_project_config(resolved)
-    art_dir_path = Path(config.artifact_dir)
-    if not art_dir_path.is_absolute():
-        art_dir_path = (resolved / art_dir_path).resolve()
+        if migration["config"] != data:
+            return run_init(resolved, template=template, url=url, source_dir=source_dir,
+                            force=force, create_dir=create_dir)
+    elif created or "capture" not in existing or existing["capture"] is None:
+        _write_json_atomic(primary_path, data, replace=active_path is not None)
 
     store = ArtifactStore(base_dir=art_dir_path)
     if store.base_dir == (resolved / DEFAULT_ARTIFACT_DIR).resolve():
         ignore_file = store.base_dir / ".gitignore"
-        if not ignore_file.exists():
-            ignore_file.write_text("*\n", encoding="utf-8")
+        try:
+            with ignore_file.open("x", encoding="utf-8") as stream:
+                stream.write("*\n")
+        except FileExistsError:
+            pass
 
-    # Initialize SQLite catalog
     Catalog(art_dir_path / "catalog.db")
-
-    effective_capture = config.capture.model_dump(exclude_none=True) if config.capture else capture_block
-    effective_mode = effective_capture.get("mode", mode)
-
-    if create_dir and effective_mode == "folder" and effective_capture.get("source_dir"):
-        (resolved / effective_capture["source_dir"]).mkdir(parents=True, exist_ok=True)
+    if create_dir and source_path is not None:
+        source_path.mkdir(parents=True, exist_ok=True)
 
     return {
         "project": config.project_id,

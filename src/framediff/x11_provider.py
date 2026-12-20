@@ -1,8 +1,10 @@
 """FFmpeg x11grab acquisition for an explicitly selected X display or window."""
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import os
 import re
-import select
+import selectors
+import stat
 import shutil
 import subprocess
 import sys
@@ -12,9 +14,17 @@ from .capture_session import Marks, Target, ffmpeg_encoders
 from .history_media import passthrough_flags
 
 
+_MAX_RECORDING_SECONDS = 30 * 60
+_MAX_RECORDING_BYTES = 8 * 1024**3
+_DISK_RESERVE_BYTES = 512 * 1024**2
+
+
 def query(*args, timeout=5):
-    result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
-                            env={**os.environ, "LC_ALL": "C"})
+    try:
+        result = subprocess.run(args, capture_output=True, text=True, timeout=timeout,
+                                env={**os.environ, "LC_ALL": "C"})
+    except subprocess.TimeoutExpired as exc:
+        raise ValueError(f"{args[0]} timed out querying the selected X display") from exc
     if result.returncode:
         raise ValueError(result.stderr.strip() or f"{args[0]} could not query the selected X display")
     return result.stdout
@@ -107,18 +117,23 @@ class X11Provider:
 
         # Keep the input's wall-clock timestamps in showinfo, then reset the
         # encoded stream origin. Its millisecond ticks are verified at publication.
+        limit = min(_MAX_RECORDING_BYTES, shutil.disk_usage(stage).free - _DISK_RESERVE_BYTES)
+        if limit <= 0:
+            raise ValueError("Insufficient staging space for X11 recording")
         args.extend(("-copyts", "-vf", "settb=1/1000000,showinfo=checksum=0,setpts=PTS-STARTPTS",
-                     *passthrough_flags(), "-enc_time_base", "1:1000", "-c:v", "ffv1", str(stage / self.stream_file)))
-        with subprocess.Popen(args, stdin=subprocess.PIPE, stderr=subprocess.PIPE, bufsize=0) as proc:
+                     *passthrough_flags(), "-enc_time_base", "1:1000", "-c:v", "ffv1", "-fs", str(limit), "-t", str(_MAX_RECORDING_SECONDS),
+                     str(stage / self.stream_file)))
+        with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, bufsize=0) as proc:
             try:
                 return watch_session(proc, sys.stdin.fileno(), lambda: geometry(display, target) == size)
             finally:
                 if proc.poll() is None:
                     proc.terminate()
                     try:
-                        proc.wait(timeout=3)
+                        proc.communicate(timeout=3)
                     except subprocess.TimeoutExpired:
                         proc.kill()
+                        proc.communicate()
 
 
 def watch_session(proc, command_fd, unchanged):
@@ -129,53 +144,72 @@ def watch_session(proc, command_fd, unchanged):
     check_at = time.monotonic() + 0.25
     stopping_at = None
     error_fd = proc.stderr.fileno()
-    while True:
-        now = time.monotonic()
-        if not times and now >= first_frame_deadline:
-            raise ValueError("X11 target produced no frames in 15 seconds")
-        if now >= check_at:
-            if not unchanged():
-                raise ValueError("X11 target resized during capture. Restart capture.")
-            check_at = now + 0.25
-        if stopping_at and now - stopping_at > 10:
-            raise ValueError("Timed out finalizing X11 capture")
-        watch = [error_fd] if stopping_at else [error_fd, command_fd]
-        ready, _, _ = select.select(watch, [], [], 0.25)
-        if error_fd in ready:
-            chunk = os.read(error_fd, 65536)
-            if not chunk:
-                break
-            errors.extend(chunk)
-            lines = errors.split(b"\n")
-            errors[:] = lines.pop()
-            for line in lines:
-                match = re.search(rb"showinfo.*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)", line)
-                if match:
-                    if int(match[1]) != len(times):
-                        raise ValueError("X11 capture reported a discontinuous frame index")
-                    if not times:
-                        print("Recording selected X11 target. Enter mark/begin/end/still SUBJECT, stop or cancel.",
-                              file=sys.stderr, flush=True)
-                    times.append(int(match[2]) * 1000)
-                elif line.strip():
-                    tail.append(line.decode(errors="replace"))
-        if command_fd in ready:
-            chunk = os.read(command_fd, 65536)
-            commands.extend(chunk)
-            lines = commands.split(b"\n")
-            commands[:] = lines.pop()
-            if not chunk:
-                lines.extend((bytes(commands), b"cancel"))
-            for line in lines:
-                action = marks.command(line.decode().strip(), len(times))
-                if action == "cancel":
-                    return dict(cancelled=True, marks=[], pts_ns=[])
-                if action == "stop":
-                    if not unchanged():
-                        raise ValueError("X11 target resized during capture. Restart capture.")
-                    proc.stdin.write(b"q\n")
-                    stopping_at = time.monotonic()
+    selector_type = selectors.PollSelector if stat.S_ISREG(os.fstat(command_fd).st_mode) else selectors.DefaultSelector
+    with selector_type() as selector, ThreadPoolExecutor(max_workers=1) as executor:
+        selector.register(error_fd, selectors.EVENT_READ)
+        selector.register(command_fd, selectors.EVENT_READ)
+        geometry_check = None
+        while True:
+            now = time.monotonic()
+            if not times and now >= first_frame_deadline:
+                raise ValueError("X11 target produced no frames in 15 seconds")
+            if geometry_check is not None and geometry_check.done():
+                if not geometry_check.result():
+                    raise ValueError("X11 target resized during capture. Restart capture.")
+                geometry_check = None
+            if not stopping_at and geometry_check is None and now >= check_at:
+                geometry_check = executor.submit(unchanged)
+                check_at = now + 0.25
+            if stopping_at and now - stopping_at > 10:
+                raise ValueError("Timed out finalizing X11 capture")
+            ready = {key.fd for key, _ in selector.select(0.25)}
+            if error_fd in ready:
+                chunk = os.read(error_fd, 65536)
+                if not chunk:
                     break
-    if proc.wait(timeout=3) != 0 or not stopping_at:
-        raise ValueError("X11 stream closed before finalization: " + "\n".join(tail))
+                errors.extend(chunk)
+                lines = errors.split(b"\n")
+                errors[:] = lines.pop()
+                for line in lines:
+                    match = re.search(rb"showinfo.*?\bn:\s*(\d+)\s+pts:\s*(-?\d+)", line)
+                    if match:
+                        if int(match[1]) != len(times):
+                            raise ValueError("X11 capture reported a discontinuous frame index")
+                        if not times:
+                            print("Recording selected X11 target. Enter mark/begin/end/still SUBJECT, stop or cancel.",
+                                  file=sys.stderr, flush=True)
+                        times.append(int(match[2]) * 1000)
+                    elif line.strip():
+                        tail.append(line.decode(errors="replace"))
+            if command_fd in ready:
+                chunk = os.read(command_fd, 65536)
+                commands.extend(chunk)
+                lines = commands.split(b"\n")
+                commands[:] = lines.pop()
+                if not chunk:
+                    lines.extend((bytes(commands), b"cancel"))
+                for line in lines:
+                    try:
+                        command = line.decode().strip()
+                    except UnicodeDecodeError as exc:
+                        raise ValueError("Recorder commands must be UTF-8") from exc
+                    action = marks.command(command, len(times))
+                    if action == "cancel":
+                        return dict(cancelled=True, marks=[], pts_ns=[])
+                    if action == "stop":
+                        try:
+                            proc.stdin.write(b"q\n")
+                        except BrokenPipeError as exc:
+                            raise ValueError("X11 stream closed before finalization") from exc
+                        selector.unregister(command_fd)
+                        stopping_at = time.monotonic()
+                        break
+        try:
+            returncode = proc.wait(timeout=3)
+        except subprocess.TimeoutExpired as exc:
+            raise ValueError("Timed out finalizing X11 capture") from exc
+        if returncode != 0 or not stopping_at:
+            raise ValueError("X11 stream closed before finalization or reached its size or duration limit: " + "\n".join(tail))
+        if (geometry_check is not None and not geometry_check.result()) or not unchanged():
+            raise ValueError("X11 target resized during capture. Restart capture.")
     return dict(cancelled=False, marks=marks.marks, pts_ns=times)
