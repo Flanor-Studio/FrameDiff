@@ -18,7 +18,7 @@ from .history_media import sync_dir
 from .history_pack import dependencies, export_pack, import_pack
 from .media import compute_file_hash
 from .publication import audit_captures, sync_captures
-from .store import ArtifactStore, CONFIG_FILENAMES, find_project_root
+from .store import ArtifactStore, CONFIG_FILENAMES, PRIMARY_CONFIG_FILENAME, find_project_root
 
 
 BACKUP = "gobs-store-backup"
@@ -106,7 +106,7 @@ def restore_project(archive, destination):
         if configs.exists():
             shutil.copytree(configs, project_stage, dirs_exist_ok=True)
         cfg_file = next((project_stage / n for n in CONFIG_FILENAMES if (project_stage / n).is_file()),
-                        project_stage / "observer.json")
+                        project_stage / PRIMARY_CONFIG_FILENAME)
         config = json.loads(cfg_file.read_bytes()) if cfg_file.exists() else {"project_id": manifest["project"]}
         artifact_dir = config.get("artifact_dir", DEFAULT_ARTIFACT_DIR)
         try:

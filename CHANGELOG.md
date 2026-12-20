@@ -5,6 +5,20 @@ All notable changes to FrameDiff will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.4.0] - 2026-12-20
+
+### Added
+
+- Add Git-like core CLI workflow: `framediff init` (stack auto-detection, `framediff.json` scaffolding, and safe legacy `observer.json` migration), `framediff snapshot` (zero-config folder/file snapshot with automatic screen/state/effect/transition/overlay classification and `--retire-missing`), `framediff status`, `framediff approve` (`--all`, `--retire`), and `framediff diff --human`.
+- Add built-in Playwright web collector (`framediff snapshot --web`, optional `framediff[web]` extra) supporting pages, hover/click states, recorded animation/effect clips with event anchors, and automatic `replay.json` route publishing.
+- Add unified visual status, approval, retirement, and snapshot endpoints (`/api/v1/status`, `/api/v1/status/approve`, `/api/v1/status/retire`, `/api/v1/snapshot`), live SSE synchronization (`/api/v1/events`, `/api/v1/sync-state`), and the `status` tool on the local stdio MCP server.
+- Add a live-synced Inspector Overview (`statusView`) with real-time CLI↔UI updates, a header `Synced` indicator, clickable status filter chips, inline **Approve** / **Approve all** / **Re-capture** controls, and actionable empty states.
+
+### Changed
+
+- Streamline `framediff --help` around the 7 core commands (`init`, `snapshot`, `record`, `status`, `diff`, `approve`, `ui`) while keeping all advanced and legacy commands fully callable.
+- Default new projects to `framediff.json` (in both Git and non-Git directories) while keeping read-only compatibility and automatic safe migration for legacy `observer.json`, `game-observer.json`, and `.observer.json` files.
+
 ## [0.3.0] - 2026-12-19
 
 ### Added

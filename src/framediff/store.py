@@ -26,12 +26,99 @@ from framediff.contracts import (
 from framediff.media import compute_file_hash
 
 
-CONFIG_FILENAMES = ["observer.json", "game-observer.json", ".observer.json"]
+PRIMARY_CONFIG_FILENAME = "framediff.json"
+LEGACY_CONFIG_FILENAMES = ["observer.json", "game-observer.json", ".observer.json"]
+CONFIG_FILENAMES = [PRIMARY_CONFIG_FILENAME, *LEGACY_CONFIG_FILENAMES]
 LEGACY_ARTIFACT_DIR = ".game-observer"
 
 
+def find_config_file(root: Path) -> Optional[Path]:
+    """Return the active config file path under root, preferring framediff.json."""
+    resolved = Path(root).resolve()
+    for cfg in CONFIG_FILENAMES:
+        cfg_file = resolved / cfg
+        if cfg_file.is_file():
+            return cfg_file
+    return None
+
+
+def _write_json_atomic(path: Path, data: Dict[str, Any]) -> None:
+    """Atomically write JSON data to path using a sibling temporary file."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_name = tempfile.mkstemp(prefix=f".{path.name}.", suffix=".tmp", dir=str(path.parent))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, indent=2)
+            stream.write("\n")
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(tmp_path, path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def migrate_legacy_config(
+    root: Path,
+    *,
+    defaults: Optional[Dict[str, Any]] = None,
+    force: bool = False,
+) -> Dict[str, Any]:
+    """Safely migrate legacy observer config files to framediff.json.
+
+    Preserves all existing user keys (including unknown/custom keys) and only
+    removes the legacy file after framediff.json is atomically written and
+    validated.
+    """
+    resolved = Path(root).resolve()
+    primary = resolved / PRIMARY_CONFIG_FILENAME
+
+    if primary.is_file() and not force:
+        with open(primary, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+        return {"path": primary, "migrated_from": None, "config": existing}
+
+    for legacy_name in LEGACY_CONFIG_FILENAMES:
+        legacy_path = resolved / legacy_name
+        if not legacy_path.is_file():
+            continue
+        with open(legacy_path, "r", encoding="utf-8") as f:
+            legacy_data = json.load(f)
+        if not isinstance(legacy_data, dict):
+            raise ValueError(f"Legacy config {legacy_name} must contain a JSON object")
+
+        merged: Dict[str, Any] = {}
+        if defaults:
+            for key, value in defaults.items():
+                if key not in legacy_data:
+                    merged[key] = value
+        merged.update(legacy_data)
+        merged.setdefault("schema_version", 1)
+        merged.setdefault("project_id", resolved.name)
+
+        # Validate before writing
+        ProjectConfig.model_validate(merged)
+
+        _write_json_atomic(primary, merged)
+        # Re-read and verify clean parse before deleting legacy file
+        with open(primary, "r", encoding="utf-8") as f:
+            verified = json.load(f)
+        ProjectConfig.model_validate(verified)
+
+        legacy_path.unlink()
+        return {"path": primary, "migrated_from": legacy_name, "config": verified}
+
+    if primary.is_file():
+        with open(primary, "r", encoding="utf-8") as f:
+            existing = json.load(f)
+        return {"path": primary, "migrated_from": None, "config": existing}
+
+    return {"path": None, "migrated_from": None, "config": None}
+
+
 def find_project_root(start_dir: Optional[Path] = None) -> Path:
-    """Find the project root by locating observer.json or .git or fallback to cwd."""
+    """Find the project root by locating framediff.json, legacy configs, .framediff, or .git."""
     current = (start_dir or Path.cwd()).resolve()
     for parent in [current, *current.parents]:
         for cfg in CONFIG_FILENAMES:
@@ -45,7 +132,7 @@ def find_project_root(start_dir: Optional[Path] = None) -> Path:
 
 
 def load_project_config(project_dir: Optional[Path] = None) -> ProjectConfig:
-    """Load project config from observer.json or return default config."""
+    """Load project config from framediff.json (or legacy observer.json) read-only."""
     root = find_project_root(project_dir)
     artifact_dir = DEFAULT_ARTIFACT_DIR
     if not (root / artifact_dir).exists() and (root / LEGACY_ARTIFACT_DIR).is_dir():

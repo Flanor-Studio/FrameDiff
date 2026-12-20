@@ -43,7 +43,8 @@ from framediff.service import (
     overview_service,
     sync_captures_from_disk,
 )
-from framediff.store import ArtifactStore, find_project_root, load_project_config
+from framediff.store import ArtifactStore, find_config_file, find_project_root, load_project_config
+from framediff.status import store_fingerprint
 
 logger = logging.getLogger("framediff.server")
 
@@ -176,6 +177,20 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     job_slots = BoundedSemaphore(18)
     jobs_lock = Lock()
 
+    # Live SSE sync listeners: set of (event_loop, asyncio.Event)
+    sse_listeners: set[tuple[asyncio.AbstractEventLoop, asyncio.Event]] = set()
+    sse_lock = Lock()
+
+    def notify_state_changed() -> None:
+        """Wake all connected SSE clients immediately after a local mutation."""
+        with sse_lock:
+            targets = list(sse_listeners)
+        for loop, ev in targets:
+            try:
+                loop.call_soon_threadsafe(ev.set)
+            except RuntimeError:
+                pass
+
     # -----------------------------------------------------------------------
     # Security Middleware
     # -----------------------------------------------------------------------
@@ -224,22 +239,101 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
     # API Routes
     # -----------------------------------------------------------------------
 
-    from framediff.history_routes import history_router
-    app.include_router(history_router(store, catalog, config.project_id))
+    from framediff.history_routes import history_router, status_router
+    app.include_router(history_router(store, catalog, config.project_id, on_change=notify_state_changed))
 
     @app.get("/api/v1/session")
     def get_session():
         """Bootstrap endpoint providing CSRF token and active project context."""
+        live_cfg = load_project_config(root)
+        cfg_file = find_config_file(root)
+        capture_summary = None
+        if live_cfg.capture:
+            capture_summary = {
+                "mode": live_cfg.capture.mode,
+                "source_dir": live_cfg.capture.source_dir,
+                "base_url": live_cfg.capture.base_url,
+                "steps_count": len(live_cfg.capture.steps),
+                "config_path": str(cfg_file) if cfg_file else None,
+            }
         return {
             "ok": True,
             "csrf_token": session_csrf_token,
             "project": {
                 "root": str(root),
-                "project_id": config.project_id,
+                "project_id": live_cfg.project_id,
                 "artifact_dir": str(art_dir_path),
-                "asset_roots": config.asset_roots,
+                "asset_roots": live_cfg.asset_roots,
+                "config_path": str(cfg_file) if cfg_file else None,
+                "capture": capture_summary,
             },
         }
+
+    @app.get("/api/v1/sync-state")
+    def get_sync_state():
+        """Return deterministic store state fingerprint for live CLI<->UI sync."""
+        return {"ok": True, **store_fingerprint(catalog, store)}
+
+    @app.get("/api/v1/events")
+    async def stream_events(
+        request: Request,
+        poll_interval: float = Query(default=0.5, ge=0.05, le=5.0),
+        max_events: Optional[int] = Query(default=None, ge=1, le=1000),
+    ):
+        """Server-Sent Events stream emitting state-changed when CLI or UI updates the store."""
+        loop = asyncio.get_running_loop()
+        wake_event = asyncio.Event()
+        entry = (loop, wake_event)
+        with sse_lock:
+            sse_listeners.add(entry)
+
+        async def event_generator():
+            try:
+                last_fp = store_fingerprint(catalog, store)
+                yield f"event: hello\ndata: {json.dumps(last_fp)}\n\n"
+                emitted = 1
+                if max_events is not None and emitted >= max_events:
+                    return
+
+                last_keepalive = time.monotonic()
+                while True:
+                    if await request.is_disconnected():
+                        break
+                    wake_event.clear()
+                    try:
+                        await asyncio.wait_for(wake_event.wait(), timeout=poll_interval)
+                    except asyncio.TimeoutError:
+                        pass
+
+                    if await request.is_disconnected():
+                        break
+
+                    current_fp = store_fingerprint(catalog, store)
+                    if current_fp["state_version"] != last_fp["state_version"]:
+                        last_fp = current_fp
+                        last_keepalive = time.monotonic()
+                        yield f"event: state-changed\ndata: {json.dumps(current_fp)}\n\n"
+                        emitted += 1
+                        if max_events is not None and emitted >= max_events:
+                            return
+                    elif time.monotonic() - last_keepalive >= 15.0:
+                        last_keepalive = time.monotonic()
+                        yield ": keepalive\n\n"
+            except asyncio.CancelledError:
+                return
+            finally:
+                with sse_lock:
+                    sse_listeners.discard(entry)
+
+        return StreamingResponse(
+            event_generator(),
+            media_type="text/event-stream",
+            headers={
+                "Cache-Control": "no-cache",
+                "Connection": "keep-alive",
+                "X-Accel-Buffering": "no",
+            },
+        )
 
     @app.get("/api/v1/replay")
     def get_replay():
@@ -441,6 +535,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
             job.result = run()
             job.stage = "completed"
             job.status = "succeeded"
+            notify_state_changed()
         except Exception as exc:
             logger.warning("Background job %s failed: %s", job.job_id, exc)
             job.error = str(exc)
@@ -523,6 +618,17 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
             raise HTTPException(status_code=404, detail=f"Job '{job_id}' not found.")
         return {"ok": True, "job": job.to_dict()}
 
+    app.include_router(
+        status_router(
+            root,
+            store,
+            catalog,
+            config.project_id,
+            queue_job=queue_job,
+            on_change=notify_state_changed,
+        )
+    )
+
     # -----------------------------------------------------------------------
     # Activity and Operations
     # -----------------------------------------------------------------------
@@ -580,6 +686,7 @@ def create_app(project_dir: Optional[Path] = None) -> FastAPI:
             hypotheses=req.hypotheses,
             limitations=req.limitations,
         )
+        notify_state_changed()
         return {"ok": True, "review": saved.model_dump()}
 
     # -----------------------------------------------------------------------

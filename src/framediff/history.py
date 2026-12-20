@@ -134,7 +134,7 @@ def change_subjects(subjects, changes, donors, project_id):
             if field in change.model_fields_set:
                 value = getattr(change, field)
                 item[field] = lookup(subjects, value)["id"] if value else None
-        if item["kind"] == "transition" and not (item.get("source") and item.get("target")):
+        if item["kind"] == "transition" and bool(item.get("source")) != bool(item.get("target")):
             raise ValueError("Transitions require both endpoints")
         if item["kind"] != "transition" and (item.get("source") or item.get("target")):
             raise ValueError("Only transitions have source and target endpoints")

@@ -7,7 +7,7 @@ from __future__ import annotations
 
 import datetime
 from typing import Any, Dict, List, Literal, Optional, Tuple
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 
 SCHEMA_VERSION = 1
 CAPTURE_BUNDLE_VERSION = 2
@@ -127,8 +127,35 @@ class GameplayEvent(BaseModel):
     data: Optional[Dict[str, Any]] = None
 
 
+class WebCaptureStep(BaseModel):
+    """Single browser step for built-in Playwright visual capture."""
+
+    key: str
+    kind: Literal["screen", "state", "transition", "effect", "overlay"] = "screen"
+    label: Optional[str] = None
+    flow: Optional[str] = None
+    url: Optional[str] = None
+    hover: Optional[str] = None
+    click: Optional[str] = None
+    selector: Optional[str] = None
+    wait_ms: int = 250
+    record_ms: Optional[int] = None
+
+
+class CaptureConfig(BaseModel):
+    """Project capture configuration used by framediff snapshot and the Inspector."""
+
+    mode: Literal["folder", "web", "desktop", "adapter"] = "folder"
+    source_dir: Optional[str] = None
+    base_url: Optional[str] = None
+    viewport: Tuple[int, int] = (1280, 720)
+    steps: List[WebCaptureStep] = Field(default_factory=list)
+
+
 class ProjectConfig(BaseModel):
-    """Project configuration for adapter and observer settings."""
+    """Project configuration for capture, adapter, and observer settings."""
+
+    model_config = ConfigDict(extra="allow")
 
     schema_version: int = SCHEMA_VERSION
     project_id: str = "default"
@@ -136,6 +163,7 @@ class ProjectConfig(BaseModel):
     artifact_dir: str = DEFAULT_ARTIFACT_DIR
     asset_roots: List[str] = Field(default_factory=list)
     scenario_dir: Optional[str] = None
+    capture: Optional[CaptureConfig] = None
 
 
 class CommandResponse(BaseModel):

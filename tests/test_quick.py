@@ -132,7 +132,7 @@ def test_record_branches_share_automatic_screens(tmp_path, monkeypatch, capsys):
     git("init", "-q", "-b", "main")
     git("commit", "--allow-empty", "-qm", "initial")
     command = init_project(tmp_path, capsys)
-    assert git("status", "--porcelain") == ""
+    assert git("status", "--porcelain") == "?? framediff.json"
 
     def still(stage, *args):
         shutil.copyfile(FIXTURES / "game.png", Path(stage) / "still.png")

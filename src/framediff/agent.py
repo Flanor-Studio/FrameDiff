@@ -1,6 +1,7 @@
 """Optional local MCP interface. The caller fixes the project at process startup."""
 
 from .quick import compare_subject, inspect_subject, verify
+from .status import compute_status
 
 
 def serve(reader):
@@ -10,6 +11,11 @@ def serve(reader):
         raise ValueError("Install 'mcp>=1.9,<2' in the FrameDiff environment to use stdio MCP") from exc
 
     server = FastMCP("FrameDiff")
+
+    @server.tool()
+    def status(against: str | None = None, head: str | None = None, variant: dict | None = None):
+        """Return Git-like visual status (added, modified, removed, missing, within_tolerance, unchanged)."""
+        return compute_status(reader._history, head=head, against=against, variant=variant)
 
     @server.tool()
     def changes(head: str | None = None, cursor: str | None = None):

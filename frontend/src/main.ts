@@ -8,6 +8,8 @@ import { renderActivityView } from "./views/activityView";
 
 import { renderReviewView } from "./views/reviewView";
 import { renderMapView } from "./views/mapView";
+import { invalidateHistoryCache } from "./views/historyView";
+import { onLiveSync, startLiveSync } from "./sync";
 
 const appDiv = document.getElementById("app") as HTMLElement;
 
@@ -49,6 +51,10 @@ async function init() {
       </nav>
 
       <div class="header-right">
+        <span id="sync-pill" class="sync-pill" data-state="synced" role="status" title="Live-synced with local FrameDiff CLI and store">
+          <span class="sync-dot" aria-hidden="true"></span>
+          <span class="sync-pill-label">Synced</span>
+        </span>
         <button id="copy-link-btn" class="btn btn-sm" title="Copy current local URL">
           <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
           Copy Link
@@ -60,6 +66,8 @@ async function init() {
   `;
 
   installCopyControls(appDiv);
+  startLiveSync(document.getElementById("sync-pill"));
+  onLiveSync(() => invalidateHistoryCache());
 
   const copyLinkBtn = document.getElementById("copy-link-btn") as HTMLButtonElement;
   copyLinkBtn.onclick = () => {
@@ -81,7 +89,8 @@ async function init() {
     const params = new URLSearchParams(queryPart || "");
 
     const route = pathPart.split("/")[1];
-    const destination = route === "map" ? (params.get("mode") === "diff" ? "overview"
+    const destination = route === "status" ? "overview"
+      : route === "map" ? (params.get("mode") === "diff" ? "overview"
       : params.get("mode") === "routes" || !params.size ? "explore" : "history")
       : ({review:"overview", activity:"overview", replay:"explore"} as Record<string,string>)[route] || route;
     document.querySelectorAll(".nav-link").forEach(link => {
@@ -91,7 +100,11 @@ async function init() {
       else link.removeAttribute("aria-current");
     });
 
-    if (pathPart === "/review") {
+    if (pathPart === "/status") {
+      const statusParams = new URLSearchParams(params);
+      statusParams.set("mode", "diff");
+      renderMapView(mainContent, statusParams);
+    } else if (pathPart === "/review") {
       renderReviewView(mainContent, params);
     } else if (pathPart === "/map") {
       renderMapView(mainContent, params);

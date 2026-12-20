@@ -3,6 +3,7 @@ import { ApiError, getReplay } from "../api";
 import { renderHistoryView } from "./historyView";
 import { anchor, button, element, url } from "./historyUi";
 import { recordedRoutes } from "./recordedRoutes";
+import { renderStatusView } from "./statusView";
 
 export async function renderMapView(parent: HTMLElement, params: URLSearchParams) {
   const root = element("section", "", "container history-view");
@@ -18,9 +19,14 @@ export async function renderMapView(parent: HTMLElement, params: URLSearchParams
   parent.replaceChildren(root);
 
   const mode = params.get("mode");
+  if (mode === "diff") {
+    routes.removeAttribute("aria-current");
+    diff.setAttribute("aria-current", "page");
+    return renderStatusView(root, params);
+  }
   const showHistory = () => {
     routes.removeAttribute("aria-current");
-    (mode === "diff" ? diff : history).setAttribute("aria-current", "page");
+    history.setAttribute("aria-current", "page");
     return renderHistoryView(root, params);
   };
   if (mode !== "routes" && params.size) return showHistory();

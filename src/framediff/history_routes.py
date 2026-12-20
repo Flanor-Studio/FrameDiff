@@ -1,7 +1,11 @@
 """Loopback Inspector routes for visual history and review."""
 
+from pathlib import Path
+from typing import Callable, Optional
+
 from fastapi import APIRouter, HTTPException
 from fastapi.responses import FileResponse, Response
+from pydantic import BaseModel
 
 from .history import VisualHistory
 from .history_annotations import AnnotationChange, annotations
@@ -13,12 +17,46 @@ from .history_query import catalog_options, resolve
 from .history_reader import DEFAULT_ITEMS, HistoryClient, HistoryQueryError
 from .history_previews import MAX_BYTES, _make_artifact, artifact as query_artifact
 from .history_review import ReviewChange, ReviewConflict, approved, decision, review, review_queue
+from .service import generate_operation_id
+from .status import approve_subjects, compute_status, retire_subject
+from .store import load_project_config
 
 
-def history_router(store, catalog, default_project):
+class StatusApproveRequest(BaseModel):
+    subjects: Optional[list[str]] = None
+    all: bool = False
+    head: Optional[str] = None
+    branch: Optional[str] = None
+    reviewer: Optional[str] = None
+    reason: str = "Approved via FrameDiff"
+    project: Optional[str] = None
+
+
+class StatusRetireRequest(BaseModel):
+    subject: str
+    head: Optional[str] = None
+    branch: Optional[str] = None
+    reason: str = "Removed"
+    project: Optional[str] = None
+
+
+class SnapshotRequest(BaseModel):
+    path: Optional[str] = None
+    web: bool = False
+    url: Optional[str] = None
+    rev: Optional[str] = None
+    branch: Optional[str] = None
+    retire_missing: bool = False
+
+
+def history_router(store, catalog, default_project, *, on_change: Optional[Callable[[], None]] = None):
     router = APIRouter(prefix="/api/v1/history")
     # Recover published records before offering the project selector.
     VisualHistory(store, catalog, default_project)
+
+    def _notify():
+        if on_change is not None:
+            on_change()
 
     def service(project):
         return VisualHistory(store, catalog, project or default_project)
@@ -122,14 +160,18 @@ def history_router(store, catalog, default_project):
     @router.post("/subject")
     def edit(change: SubjectChange, project: str, rev: str):
         try:
-            return service(project).apply(Submission(revision=rev, subjects=[change]), store.base_dir)
+            res = service(project).apply(Submission(revision=rev, subjects=[change]), store.base_dir)
+            _notify()
+            return res
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
     @router.post("/assignment")
     def correct_assignment(change: AssignmentCorrection, project: str, rev: str):
         try:
-            return service(project).apply(Submission(revision=rev, corrections=[change]), store.base_dir)
+            res = service(project).apply(Submission(revision=rev, corrections=[change]), store.base_dir)
+            _notify()
+            return res
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -158,7 +200,9 @@ def history_router(store, catalog, default_project):
     @router.post("/policy")
     def save_policy(policy: PixelPolicy, project: str, rev: str):
         try:
-            return service(project).apply(Submission(revision=rev, policies=[policy]), store.base_dir)
+            res = service(project).apply(Submission(revision=rev, policies=[policy]), store.base_dir)
+            _notify()
+            return res
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -190,7 +234,9 @@ def history_router(store, catalog, default_project):
     @router.post("/review")
     def submit_review(change: ReviewChange, branch: str, rev: str, project: str | None = None):
         try:
-            return review(service(project), branch, rev, change)
+            res = review(service(project), branch, rev, change)
+            _notify()
+            return res
         except ReviewConflict as exc:
             raise HTTPException(409, exc.detail) from exc
         except ValueError as exc:
@@ -224,8 +270,10 @@ def history_router(store, catalog, default_project):
         try:
             history = service(project)
             rev = history.observation(change.observation)["revision"]
-            return history.apply(Submission(revision=rev, annotation=change, submission="annotation:" + request_id),
-                                 store.base_dir)["annotation"]
+            res = history.apply(Submission(revision=rev, annotation=change, submission="annotation:" + request_id),
+                                store.base_dir)["annotation"]
+            _notify()
+            return res
         except ValueError as exc:
             raise HTTPException(400, str(exc)) from exc
 
@@ -255,5 +303,144 @@ def history_router(store, catalog, default_project):
             return FileResponse(path, media_type=mime)
         except ValueError as exc:
             raise HTTPException(404, str(exc)) from exc
+
+    return router
+
+
+def status_router(
+    root: Path,
+    store,
+    catalog,
+    default_project: str,
+    *,
+    queue_job,
+    on_change: Optional[Callable[[], None]] = None,
+):
+    """Unified Git-like status, approval, retirement, and snapshot API routes."""
+    router = APIRouter(prefix="/api/v1")
+
+    def service(project: Optional[str]):
+        return VisualHistory(store, catalog, project or default_project)
+
+    def _notify():
+        if on_change is not None:
+            on_change()
+
+    @router.get("/status")
+    def get_status(
+        project: Optional[str] = None,
+        head: Optional[str] = None,
+        against: Optional[str] = None,
+        variant: Optional[str] = None,
+        branch: Optional[str] = None,
+    ):
+        try:
+            return compute_status(
+                service(project),
+                head=head,
+                against=against,
+                variant=variant,
+                branch=branch,
+            )
+        except HistoryQueryError as exc:
+            code = 404 if exc.code.endswith("_not_found") else 400
+            raise HTTPException(code, {"code": exc.code, "message": str(exc)}) from exc
+        except ValueError as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/status/approve")
+    def post_status_approve(req: StatusApproveRequest):
+        try:
+            res = approve_subjects(
+                service(req.project),
+                subjects=req.subjects,
+                approve_all=req.all,
+                head=req.head,
+                branch=req.branch,
+                reviewer=req.reviewer,
+                reason=req.reason,
+            )
+            _notify()
+            return {"ok": True, **res}
+        except ReviewConflict as exc:
+            raise HTTPException(409, exc.detail) from exc
+        except (HistoryQueryError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/status/retire")
+    def post_status_retire(req: StatusRetireRequest):
+        try:
+            res = retire_subject(
+                service(req.project),
+                req.subject,
+                head=req.head,
+                branch=req.branch,
+                reason=req.reason,
+            )
+            _notify()
+            return {"ok": True, **res}
+        except (HistoryQueryError, ValueError) as exc:
+            raise HTTPException(400, str(exc)) from exc
+
+    @router.post("/snapshot", status_code=202)
+    def post_snapshot(req: SnapshotRequest):
+        cfg = load_project_config(root)
+        use_web = bool(req.web or (req.path is None and cfg.capture and cfg.capture.mode == "web"))
+        if not use_web and req.path is None and not (cfg.capture and cfg.capture.source_dir):
+            raise HTTPException(
+                400,
+                "No capture source configured in framediff.json. Configure capture.source_dir or web steps first.",
+            )
+
+        def _run_snapshot():
+            from .snapshot import snapshot_path
+            from .web_capture import capture_web
+
+            op_id = generate_operation_id("snapshot")
+            catalog.record_operation_start(
+                op_id,
+                "snapshot",
+                caller="ui",
+                project_id=cfg.project_id,
+                inputs=req.model_dump(exclude_none=True),
+            )
+            try:
+                if use_web:
+                    result = capture_web(
+                        root,
+                        cfg,
+                        store,
+                        catalog,
+                        base_url=req.url,
+                        rev=req.rev,
+                        branch=req.branch,
+                        retire_missing=req.retire_missing,
+                    )
+                else:
+                    result = snapshot_path(
+                        root,
+                        cfg,
+                        store,
+                        catalog,
+                        path=Path(req.path) if req.path else None,
+                        rev=req.rev,
+                        branch=req.branch,
+                        retire_missing=req.retire_missing,
+                    )
+                catalog.record_operation_end(
+                    op_id,
+                    outputs={
+                        "revision": result.get("revision"),
+                        "captured": len(result.get("captured") or []),
+                        "retired": len(result.get("retired") or []),
+                    },
+                )
+                _notify()
+                return result
+            except Exception as exc:
+                catalog.record_operation_end(op_id, status="failed", error=str(exc))
+                raise
+
+        return queue_job("snapshot", req, _run_snapshot)
 
     return router

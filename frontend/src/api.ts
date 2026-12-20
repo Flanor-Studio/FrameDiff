@@ -3,6 +3,14 @@
  * Automatically fetches and includes CSRF token for mutating requests.
  */
 
+export interface CaptureSummaryConfig {
+  mode: string;
+  source_dir?: string | null;
+  base_url?: string | null;
+  steps_count: number;
+  config_path?: string | null;
+}
+
 export interface SessionInfo {
   token: string;
   project: {
@@ -10,7 +18,99 @@ export interface SessionInfo {
     project_id: string;
     artifact_dir: string;
     asset_roots: string[];
+    config_path?: string | null;
+    capture?: CaptureSummaryConfig | null;
   };
+}
+
+export interface StatusObservation {
+  id: string;
+  revision: string;
+  variant: Record<string, unknown>;
+  variant_key: string;
+  is_clip: boolean;
+  start_ms?: number | null;
+  end_ms?: number | null;
+  width?: number | null;
+  height?: number | null;
+  mime?: string | null;
+  event?: string | null;
+  occurrence?: number | null;
+  visual_digest?: string | null;
+  thumbnail_url: string;
+  media_url: string;
+  address: string;
+}
+
+export type StatusBucket =
+  | "modified"
+  | "added"
+  | "removed"
+  | "missing"
+  | "attention"
+  | "within_tolerance"
+  | "unchanged";
+
+export interface StatusItem {
+  subject: string;
+  key: string;
+  label: string;
+  kind: string;
+  flow: string;
+  status: StatusBucket;
+  reason?: string | null;
+  variant_key?: string | null;
+  approved: boolean;
+  review_status?: string | null;
+  baseline_source?: string | null;
+  head: StatusObservation | null;
+  base: StatusObservation | null;
+  metrics: {
+    changed_pixels?: number;
+    changed_ratio?: number;
+    global_luminance_ssim?: number;
+    within_tolerance?: boolean;
+    pixel_status?: string;
+    regions?: Array<Record<string, any>>;
+    diff_url?: string;
+    start_ms?: number;
+    end_ms?: number;
+    duration_ms?: number;
+    before_duration_ms?: number;
+    duration_delta_ms?: number;
+    onset_delta_ms?: number;
+    motion_status?: string;
+  };
+  address: string;
+  compare_url: string;
+}
+
+export interface VisualStatusResponse {
+  schema_version: number;
+  project: string;
+  project_id: string | null;
+  revision: string | null;
+  branch: string | null;
+  baseline_mode: string;
+  baseline: string | null;
+  baseline_revision?: string | null;
+  variant?: Record<string, unknown> | null;
+  state_version: string;
+  counts: Record<StatusBucket, number>;
+  total: number;
+  checked: number;
+  clean: boolean;
+  items: StatusItem[];
+  groups: Record<StatusBucket, StatusItem[]>;
+}
+
+export interface SyncStateResponse {
+  ok: boolean;
+  state_version: string;
+  vh_sequence: number;
+  captures_count: number;
+  operations_seq: number;
+  replay_mtime_ns: number;
 }
 
 export interface CaptureSummary {
@@ -368,5 +468,68 @@ export function recaptureView(view: string): Promise<{ job_id: string }> {
   return request("/api/v1/replay/capture", {
     method: "POST",
     body: JSON.stringify({ view }),
+  });
+}
+
+export async function getSyncState(): Promise<SyncStateResponse> {
+  return request<SyncStateResponse>("/api/v1/sync-state");
+}
+
+export async function getVisualStatus(params: {
+  project?: string | null;
+  head?: string | null;
+  against?: string | null;
+  variant?: string | null;
+  branch?: string | null;
+} = {}): Promise<VisualStatusResponse> {
+  const qs = new URLSearchParams();
+  if (params.project) qs.set("project", params.project);
+  if (params.head) qs.set("head", params.head);
+  if (params.against) qs.set("against", params.against);
+  if (params.variant) qs.set("variant", params.variant);
+  if (params.branch) qs.set("branch", params.branch);
+  const query = qs.toString();
+  return request<VisualStatusResponse>(query ? `/api/v1/status?${query}` : "/api/v1/status");
+}
+
+export async function approveStatus(payload: {
+  subjects?: string[];
+  all?: boolean;
+  head?: string | null;
+  branch?: string | null;
+  reviewer?: string;
+  reason?: string;
+  project?: string | null;
+}): Promise<{ ok: boolean; approved: Array<Record<string, any>>; skipped: string[]; status: VisualStatusResponse }> {
+  return request("/api/v1/status/approve", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function retireStatus(payload: {
+  subject: string;
+  head?: string | null;
+  branch?: string | null;
+  reason?: string;
+  project?: string | null;
+}): Promise<{ ok: boolean; retired: Record<string, any>; status: VisualStatusResponse }> {
+  return request("/api/v1/status/retire", {
+    method: "POST",
+    body: JSON.stringify(payload),
+  });
+}
+
+export async function triggerSnapshot(payload: {
+  path?: string;
+  web?: boolean;
+  url?: string;
+  rev?: string;
+  branch?: string;
+  retire_missing?: boolean;
+} = {}): Promise<{ ok: boolean; job_id: string; status: string }> {
+  return request("/api/v1/snapshot", {
+    method: "POST",
+    body: JSON.stringify(payload),
   });
 }

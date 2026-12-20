@@ -152,7 +152,7 @@ def _publish_command(args: argparse.Namespace, *, from_adapter: bool) -> None:
         if from_adapter:
             adapter = AdapterClient(config, project_dir=root)
             if not adapter.has_adapter:
-                raise ValueError("Cannot capture: No adapter configured in observer.json.")
+                raise ValueError("Cannot capture: No adapter configured in framediff.json.")
             directory, artifact, data = publish_capture(store, catalog, adapter, manifest)
         else:
             directory, artifact, _ = publish_ingest(
@@ -503,42 +503,96 @@ def handle_assets(args: argparse.Namespace) -> None:
 # CLI Parser Setup
 # ---------------------------------------------------------------------------
 
+CORE_COMMANDS = ("init", "snapshot", "record", "status", "diff", "approve", "ui")
+
+CLI_DESCRIPTION = "FrameDiff — Git-like visual diffing, review, and live Inspector."
+
+CLI_EPILOG = """Advanced / Legacy commands (run `framediff <command> --help` for details):
+  Visual history:  history, changes, verify, find, search, map, neighbors, evidence, observe
+  Playable routes: replay
+  Capture & media: capture, ingest, overview, frame, crop, clip, audio, inspect, compare, assets
+  Tools & setup:   mcp, doctor, reindex, update"""
+
+
 def create_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="framediff",
-        description="FrameDiff: CLI for game evidence capture, inspection, and comparison.",
+        description=CLI_DESCRIPTION,
+        epilog=CLI_EPILOG,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose stderr output")
     parser.add_argument("--project-dir", "--project", dest="project_dir", help="Explicit project directory path")
 
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command", required=True, metavar="<command>")
 
+    # 1. init
+    p_init = subparsers.add_parser("init", help="Initialize framediff.json (or migrate legacy config) & detect stack")
+    p_init.add_argument("--template", choices=["web", "folder", "desktop"], help="Capture template to scaffold")
+    p_init.add_argument("--url", help="Base URL for web capture template (e.g. http://localhost:5173)")
+    p_init.add_argument("--dir", dest="source_dir", help="Capture folder path for folder template")
+    p_init.add_argument("--force", action="store_true", help="Overwrite existing capture settings in framediff.json")
+    p_init.add_argument("--create-dir", action="store_true", help="Create the configured folder capture directory")
+    p_init.add_argument("--json", action="store_true", help="Emit compact JSON response")
+
+    # 2. snapshot
+    p_snap = subparsers.add_parser("snapshot", help="Capture visual evidence from a folder/file or --web Playwright steps")
+    p_snap.add_argument("path", nargs="?", type=Path, help="Folder or image/video file to snapshot")
+    p_snap.add_argument("--web", action="store_true", help="Run built-in Playwright web capture from framediff.json")
+    p_snap.add_argument("--url", help="Override capture.base_url for --web capture")
+    p_snap.add_argument("--rev", help="Explicit revision identifier")
+    p_snap.add_argument("--branch", help="Explicit branch reference")
+    p_snap.add_argument("--retire-missing", action="store_true", help="Mark previously tracked subjects missing from this snapshot as Removed")
+    p_snap.add_argument("--json", action="store_true", help="Emit compact JSON response")
+
+    # 3. record & 5. diff (registered via history_cli along with advanced history commands)
     from framediff.history_cli import add_parsers
     add_parsers(subparsers)
-    subparsers.add_parser("mcp", help="Serve local evidence tools over stdio with the optional mcp package")
-    subparsers.add_parser("init", help="Initialize local storage and project configuration")
-    verify = subparsers.add_parser("verify", help="Check indexed evidence against a revision or first parent")
+
+    # 4. status
+    p_status = subparsers.add_parser("status", help="Git-like summary of Added / Modified / Removed / Missing / Unchanged")
+    p_status.add_argument("--against", help="Compare against an explicit revision or reference")
+    p_status.add_argument("--head", help="Inspect a specific revision or reference (defaults to latest)")
+    p_status.add_argument("--variant", help="Filter by exact JSON variant object")
+    p_status.add_argument("--branch", help="Evaluate approvals against this branch")
+    p_status.add_argument("--all", action="store_true", help="Include unchanged subjects in terminal output")
+    p_status.add_argument("--json", action="store_true", help="Emit compact JSON response")
+
+    # 6. approve
+    p_approve = subparsers.add_parser("approve", help="Approve added/modified visuals as the branch baseline")
+    p_approve.add_argument("subjects", nargs="*", help="Subject keys or IDs to approve")
+    p_approve.add_argument("--all", action="store_true", help="Approve all added, modified, and within-tolerance visuals")
+    p_approve.add_argument("--retire", metavar="SUBJECT", help="Retire a removed subject so it is tracked under Removed")
+    p_approve.add_argument("--reason", default="Approved via FrameDiff", help="Approval or retirement reason")
+    p_approve.add_argument("--reviewer", help="Reviewer name (defaults to local OS user)")
+    p_approve.add_argument("--branch", help="Target branch for approval")
+    p_approve.add_argument("--head", help="Target revision (defaults to latest)")
+    p_approve.add_argument("--json", action="store_true", help="Emit compact JSON response")
+
+    # 7. ui
+    p_ui = subparsers.add_parser("ui", help="Launch the live-synced local browser Inspector")
+    p_ui.add_argument("--project", dest="project", help="Project directory path")
+    p_ui.add_argument("--port", type=int, default=None, help="Local port to bind")
+    p_ui.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+
+    # Advanced / Legacy commands (kept 100% functional, suppressed from primary subcommand list)
+    subparsers.add_parser("mcp", help=argparse.SUPPRESS, description="Serve local evidence tools over stdio with the optional mcp package")
+    verify = subparsers.add_parser("verify", help=argparse.SUPPRESS, description="Check indexed evidence against a revision or first parent")
     verify.add_argument("--against")
     verify.add_argument("--head")
     verify.add_argument("--variant")
     verify.add_argument("--html", type=Path, help="Write a new standalone evidence report")
     verify.add_argument("--fail-on", nargs="+", choices=["changed", "missing", "new", "none"],
                         default=["changed", "missing", "new"])
-    subparsers.add_parser("update", help="Install the latest stable FrameDiff release")
-
-    # framediff ui [--project PATH] [--port PORT] [--no-open]
-    p_ui = subparsers.add_parser("ui", help="Start the local browser Inspector")
-    p_ui.add_argument("--project", dest="project", help="Project directory path")
-    p_ui.add_argument("--port", type=int, default=None, help="Local port to bind")
-    p_ui.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
+    subparsers.add_parser("update", help=argparse.SUPPRESS, description="Install the latest stable FrameDiff release")
 
     # framediff doctor
-    p_doctor = subparsers.add_parser("doctor", help="Check configuration, FFmpeg, and adapter capabilities")
+    p_doctor = subparsers.add_parser("doctor", help=argparse.SUPPRESS, description="Check configuration, FFmpeg, and adapter capabilities")
     p_doctor.add_argument("--audit", action="store_true", help="Audit published and incomplete captures")
-    subparsers.add_parser("reindex", help="Rebuild the capture index from published files")
+    subparsers.add_parser("reindex", help=argparse.SUPPRESS, description="Rebuild the capture index from published files")
 
-    replay = subparsers.add_parser("replay", help="Explore, capture, and browse playable game journeys")
+    replay = subparsers.add_parser("replay", help=argparse.SUPPRESS, description="Explore, capture, and browse playable game journeys")
     replay_commands = replay.add_subparsers(dest="replay_action", required=True)
     replay_commands.add_parser("list", help="Search saved views by name, key, or state").add_argument("query", nargs="?", default="")
     replay_commands.add_parser("show", help="Read the published replay or locate a view").add_argument("view", nargs="?")
@@ -546,12 +600,12 @@ def create_parser() -> argparse.ArgumentParser:
     replay_commands.add_parser("explore", help="Run real inputs and discover controls at the resulting view").add_argument("inputs", nargs="*")
 
     # framediff capture <scenario>
-    p_cap = subparsers.add_parser("capture", help="Run a project scenario and register its evidence")
+    p_cap = subparsers.add_parser("capture", help=argparse.SUPPRESS, description="Run a project scenario and register its evidence")
     p_cap.add_argument("scenario", help="Scenario identifier to execute via adapter")
     p_cap.add_argument("--build", help="Build identifier")
 
     # framediff ingest <recording>
-    p_ing = subparsers.add_parser("ingest", help="Register an existing recording")
+    p_ing = subparsers.add_parser("ingest", help=argparse.SUPPRESS, description="Register an existing recording")
     p_ing.add_argument("recording", help="Path to existing video recording")
     p_ing.add_argument("--scenario", help="Associated scenario name")
     p_ing.add_argument("--build", help="Build identifier")
@@ -561,34 +615,34 @@ def create_parser() -> argparse.ArgumentParser:
     p_ing.add_argument("--runtime", help="Optional path to runtime.json")
 
     # framediff overview <capture>
-    p_over = subparsers.add_parser("overview", help="Timestamped overview plus frame references")
+    p_over = subparsers.add_parser("overview", help=argparse.SUPPRESS, description="Timestamped overview plus frame references")
     p_over.add_argument("capture", help="Capture ID")
     p_over.add_argument("--frames", type=int, default=8, help="Number of evenly spaced frames")
 
     # framediff frame <capture> --at-ms <ms>
-    p_frm = subparsers.add_parser("frame", help="Extract a frame with its actual timestamp")
+    p_frm = subparsers.add_parser("frame", help=argparse.SUPPRESS, description="Extract a frame with its actual timestamp")
     p_frm.add_argument("capture", help="Capture ID")
     p_frm.add_argument("--at-ms", type=float, required=True, help="Timestamp in milliseconds")
 
     # framediff crop <frame> --rect <x,y,w,h>
-    p_crop = subparsers.add_parser("crop", help="Detailed region linked to original frame")
+    p_crop = subparsers.add_parser("crop", help=argparse.SUPPRESS, description="Detailed region linked to original frame")
     p_crop.add_argument("frame", help="Frame artifact ID or path")
     p_crop.add_argument("--rect", required=True, help="Crop rectangle x,y,width,height")
 
     # framediff clip <capture> --from-ms <ms> --to-ms <ms>
-    p_clip = subparsers.add_parser("clip", help="Short video interval")
+    p_clip = subparsers.add_parser("clip", help=argparse.SUPPRESS, description="Short video interval")
     p_clip.add_argument("capture", help="Capture ID")
     p_clip.add_argument("--from-ms", type=int, required=True, help="Start timestamp in ms")
     p_clip.add_argument("--to-ms", type=int, required=True, help="End timestamp in ms")
 
     # framediff audio <capture> --from-ms <ms> --to-ms <ms>
-    p_aud = subparsers.add_parser("audio", help="Audio interval")
+    p_aud = subparsers.add_parser("audio", help=argparse.SUPPRESS, description="Audio interval")
     p_aud.add_argument("capture", help="Capture ID")
     p_aud.add_argument("--from-ms", type=int, required=True, help="Start timestamp in ms")
     p_aud.add_argument("--to-ms", type=int, required=True, help="End timestamp in ms")
 
     # framediff inspect [capture] --object <name> [--scope recorded|live|source] [--live]
-    p_insp = subparsers.add_parser("inspect", help="Inspect runtime objects (recorded, live, or source declaration)")
+    p_insp = subparsers.add_parser("inspect", help=argparse.SUPPRESS, description="Inspect runtime objects (recorded, live, or source declaration)")
     p_insp.add_argument("capture", nargs="?", help="Capture ID (required for recorded runtime scope)")
     p_insp.add_argument("--rev", help="Visual subject revision")
     p_insp.add_argument("--variant")
@@ -597,7 +651,7 @@ def create_parser() -> argparse.ArgumentParser:
     p_insp.add_argument("--live", action="store_true", help="Alias for --scope live")
 
     # framediff compare <before> <after> [--event <name>] [--at-ms <ms>]
-    p_cmp = subparsers.add_parser("compare", help="Event-aligned comparison artifacts")
+    p_cmp = subparsers.add_parser("compare", help=argparse.SUPPRESS, description="Event-aligned comparison artifacts")
     p_cmp.add_argument("before", help="Before Capture ID")
     p_cmp.add_argument("--base", help="Compare a visual subject against this revision")
     p_cmp.add_argument("--head")
@@ -616,12 +670,18 @@ def create_parser() -> argparse.ArgumentParser:
     p_cmp.add_argument("--no-diff", action="store_true", help="Skip pixel difference generation")
 
     # framediff assets [search|sync]
-    p_ast = subparsers.add_parser("assets", help="Asset metadata and search")
+    p_ast = subparsers.add_parser("assets", help=argparse.SUPPRESS, description="Asset metadata and search")
     ast_subs = p_ast.add_subparsers(dest="assets_subcommand", required=True)
     p_ast_search = ast_subs.add_parser("search", help="Search asset metadata via FTS5")
     p_ast_search.add_argument("query", help="Search query string")
     p_ast_search.add_argument("--limit", type=int, default=50, help="Max search results")
     p_ast_sync = ast_subs.add_parser("sync", help="Sync assets from adapter or disk into catalog")
+
+    # Keep only the 7 core commands visible in the top-level subcommands help list
+    subparsers._choices_actions = [
+        action for action in subparsers._choices_actions if action.dest in CORE_COMMANDS
+    ]
+    subparsers._choices_actions.sort(key=lambda a: CORE_COMMANDS.index(a.dest))
 
     return parser
 
@@ -634,20 +694,107 @@ def main(argv: Optional[List[str]] = None) -> None:
 
     try:
         if args.command == "init":
-            from framediff.store import CONFIG_FILENAMES
+            from framediff.formatters import format_init
+            from framediff.init_wizard import run_init
 
-            root, config, store, _ = get_environment(args.project_dir)
-            if store.base_dir == root / ".framediff":
-                ignore = store.base_dir / ".gitignore"
-                if not ignore.exists():
-                    with ignore.open("x", encoding="utf-8") as output:
-                        output.write("*\n")
-            if not (root / ".git").exists() and not any((root / name).exists() for name in CONFIG_FILENAMES):
-                with (root / "observer.json").open("x", encoding="utf-8") as output:
-                    json.dump(dict(project_id=config.project_id, artifact_dir=config.artifact_dir), output)
-                    output.write("\n")
-            print_response(CommandResponse(data=dict(project=config.project_id, storage=str(store.base_dir))))
-        if args.command == "update":
+            target_dir = Path(args.project_dir).resolve() if args.project_dir else find_project_root(Path.cwd())
+            result = run_init(
+                target_dir,
+                template=args.template,
+                url=args.url,
+                source_dir=args.source_dir,
+                force=args.force,
+                create_dir=args.create_dir,
+            )
+            if args.json or not sys.stdout.isatty():
+                print_response(CommandResponse(data=result))
+            sys.stdout.write(format_init(result) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        elif args.command == "snapshot":
+            from framediff.formatters import format_snapshot
+            from framediff.snapshot import snapshot_path
+            from framediff.web_capture import capture_web
+
+            root, config, store, catalog = get_environment(args.project_dir)
+            use_web = bool(args.web or (args.path is None and config.capture and config.capture.mode == "web"))
+            if use_web:
+                result = capture_web(
+                    root,
+                    config,
+                    store,
+                    catalog,
+                    base_url=args.url,
+                    rev=args.rev,
+                    branch=args.branch,
+                    retire_missing=args.retire_missing,
+                )
+            else:
+                result = snapshot_path(
+                    root,
+                    config,
+                    store,
+                    catalog,
+                    path=args.path,
+                    rev=args.rev,
+                    branch=args.branch,
+                    retire_missing=args.retire_missing,
+                )
+            if args.json:
+                print_response(CommandResponse(data=result))
+            sys.stdout.write(format_snapshot(result) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        elif args.command == "status":
+            from framediff.formatters import format_status
+            from framediff.history import VisualHistory
+            from framediff.status import compute_status
+
+            _, config, store, catalog = get_environment(args.project_dir)
+            history = VisualHistory(store, catalog, config.project_id)
+            result = compute_status(
+                history,
+                head=args.head,
+                against=args.against,
+                variant=args.variant,
+                branch=args.branch,
+            )
+            if args.json:
+                print_response(CommandResponse(data=result))
+            sys.stdout.write(format_status(result, show_unchanged=args.all) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        elif args.command == "approve":
+            from framediff.formatters import format_approve
+            from framediff.history import VisualHistory
+            from framediff.status import approve_subjects, retire_subject
+
+            _, config, store, catalog = get_environment(args.project_dir)
+            history = VisualHistory(store, catalog, config.project_id)
+            if args.retire:
+                result = retire_subject(
+                    history,
+                    args.retire,
+                    head=args.head,
+                    branch=args.branch,
+                    reason=args.reason,
+                )
+            else:
+                result = approve_subjects(
+                    history,
+                    subjects=args.subjects,
+                    approve_all=args.all,
+                    head=args.head,
+                    branch=args.branch,
+                    reviewer=args.reviewer,
+                    reason=args.reason,
+                )
+            if args.json:
+                print_response(CommandResponse(data=result))
+            sys.stdout.write(format_approve(result) + "\n")
+            sys.stdout.flush()
+            sys.exit(0)
+        elif args.command == "update":
             from framediff.update import update
 
             try:
@@ -691,6 +838,11 @@ def main(argv: Optional[List[str]] = None) -> None:
                     exit_code = 1
                 else:
                     exit_code = 0
+                if args.command == "diff" and getattr(args, "human", False):
+                    from framediff.formatters import format_diff
+                    sys.stdout.write(format_diff(result) + "\n")
+                    sys.stdout.flush()
+                    sys.exit(exit_code)
                 print_response(CommandResponse(ok=not exit_code, data=result), exit_code=exit_code)
             except HistoryQueryError as exc:
                 print_response(CommandResponse(ok=False, error=str(exc), error_details={"code": exc.code}), exit_code=1)
@@ -742,6 +894,11 @@ def main(argv: Optional[List[str]] = None) -> None:
             print_response(resp, exit_code=1)
     except Exception as e:
         logger.exception("Unexpected error during execution: %s", e)
+        human_error_cmd = args.command in ("snapshot", "status", "approve") and not getattr(args, "json", False)
+        if human_error_cmd:
+            sys.stderr.write(f"Error: {e}\n")
+            sys.stderr.flush()
+            sys.exit(1)
         resp = CommandResponse(ok=False, error=str(e))
         print_response(resp, exit_code=1)
 

@@ -274,6 +274,10 @@ async function visualDiff(root: HTMLElement, scope: URLSearchParams) {
 type VisualMap = {revision: string; subjects: Subject[]};
 let lastMap: {key: string; data: VisualMap} | undefined;
 
+export function invalidateHistoryCache() {
+  lastMap = undefined;
+}
+
 export async function renderHistoryView(root: HTMLElement, params: URLSearchParams) {
   try {
     const projects = await read<Project[]>("projects");
