@@ -72,16 +72,17 @@ def _check_path_component(value: str, kind: str) -> None:
 def _copy_file_atomic(src: Path, dst: Path) -> None:
     """Copy src to dst via a fsynced sibling temp file so readers never see a partial file."""
     fd, tmp_name = tempfile.mkstemp(prefix=f".{dst.name}.", suffix=".tmp", dir=str(dst.parent))
-    os.close(fd)
     tmp_path = Path(tmp_name)
     try:
-        shutil.copy2(src, tmp_path)
-        with open(tmp_path, "rb") as stream:
+        with os.fdopen(fd, "wb") as stream, src.open("rb") as source:
+            shutil.copyfileobj(source, stream)
+            stream.flush()
             os.fsync(stream.fileno())
+        shutil.copystat(src, tmp_path)
         os.replace(tmp_path, dst)
-    except Exception:
+    finally:
         tmp_path.unlink(missing_ok=True)
-        raise
+
 
 
 def migrate_legacy_config(
@@ -331,7 +332,7 @@ class ArtifactStore:
         published = manifest.model_copy(update={"capture_id": capture_id, "bundle_version": CAPTURE_BUNDLE_VERSION})
         with tempfile.TemporaryDirectory(dir=self.staging_dir) as temp:
             stage = Path(temp)
-            shutil.copy2(video_src, stage / "video.mp4")
+            shutil.copyfile(video_src, stage / "video.mp4")
             (stage / "derived").mkdir()
             with (stage / "events.jsonl").open("w", encoding="utf-8") as stream:
                 for event in events or ():
@@ -348,8 +349,10 @@ class ArtifactStore:
         (stage / "manifest.json").write_text(manifest.model_dump_json(indent=2), encoding="utf-8")
         names = ["manifest.json", "video.mp4"]
         names.extend(name for name in ("events.jsonl", "runtime.json") if (stage / name).is_file())
+        # Windows needs a write-capable handle to flush the staged recording.
+        mode = "r+b" if os.name == "nt" else "rb"
         for name in names:
-            with (stage / name).open("rb") as stream:
+            with (stage / name).open(mode) as stream:
                 os.fsync(stream.fileno())
         hashes = {name: compute_file_hash(stage / name) for name in names}
         self.write_completion(stage, hashes)

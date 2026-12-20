@@ -8,7 +8,7 @@ import subprocess
 import sys
 from typing import Tuple
 import pytest
-from PIL import Image, ImageChops
+from PIL import Image
 
 # Ensure local workspace src is imported first
 src_path = str(Path(__file__).resolve().parent.parent / "src")
@@ -76,6 +76,8 @@ def cfr_fixture(tmp_path_factory) -> Tuple[Path, Path]:
         str(video_path),
         "-fps_mode",
         "passthrough",
+        "-pix_fmt",
+        "rgba",
         str(ref_dir / "frame_%04d.png"),
     ]
     res = subprocess.run(ref_cmd, capture_output=True, check=False)
@@ -118,6 +120,8 @@ def vfr_fixture(tmp_path_factory) -> Tuple[Path, Path]:
         str(video_path),
         "-fps_mode",
         "passthrough",
+        "-pix_fmt",
+        "rgba",
         str(ref_dir / "frame_%04d.png"),
     ]
     res = subprocess.run(ref_cmd, capture_output=True, check=False)
@@ -160,6 +164,8 @@ def long_gop_fixture(tmp_path_factory) -> Tuple[Path, Path]:
         str(video_path),
         "-fps_mode",
         "passthrough",
+        "-pix_fmt",
+        "rgba",
         str(ref_dir / "frame_%04d.png"),
     ]
     res = subprocess.run(ref_cmd, capture_output=True, check=False)
@@ -200,6 +206,8 @@ def nonzero_start_fixture(tmp_path_factory) -> Tuple[Path, Path]:
         str(video_path),
         "-fps_mode",
         "passthrough",
+        "-pix_fmt",
+        "rgba",
         str(ref_dir / "frame_%04d.png"),
     ]
     res = subprocess.run(ref_cmd, capture_output=True, check=False)
@@ -529,9 +537,8 @@ def test_png_pixels_matched_to_reference_decode(fixture_name, request, tmp_path:
         ref_path = ref_files[ord_val]
 
         with Image.open(extracted_path) as img_ext, Image.open(ref_path) as img_ref:
-            diff = ImageChops.difference(img_ext.convert("RGB"), img_ref.convert("RGB"))
-            bbox = diff.getbbox()
-            assert bbox is None, (
+            assert img_ext.mode == img_ref.mode == "RGBA"
+            assert img_ext.tobytes() == img_ref.tobytes(), (
                 f"Pixel mismatch between extracted PNG {extracted_path.name} "
                 f"and reference frame {ref_path.name} for {fixture_name} ordinal {ord_val}"
             )
