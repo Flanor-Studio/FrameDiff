@@ -7,7 +7,7 @@ FrameDiff is a local toolkit for capturing, browsing, and comparing game recordi
 Install FFmpeg and ffprobe. Install the release wheel or use `pip install '.[ui]'` from a source checkout.
 
 ```sh
-pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.3.0/framediff-0.3.0-py3-none-any.whl'
+pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.5.0/framediff-0.5.0-py3-none-any.whl'
 ```
 
 Run these commands in your game project on Linux.
@@ -21,6 +21,10 @@ framediff ui
 Select your game window. Enter `mark main-menu` in the terminal while the menu is visible. Enter `stop` to save. The Inspector opens on **Overview**. Use **Library** to reopen the recording. For a single screenshot, use `framediff record --still main-menu`. Check [Linux capture requirements](docs/linux-capture-qualification.md) if the window picker doesn't open.
 
 You can also import existing video with `framediff ingest recording.mp4`. Imported captures appear in **Library**. [Mark observations](docs/visual-history.md#author-a-map-and-mark-evidence) to include them in comparisons.
+
+## Refresh an adapter project
+
+After a game change, run `framediff refresh` in the project directory. FrameDiff records the scenarios advertised by the adapter, syncs supported assets, and runs the journeys in `replay.json`. It publishes the playable replay and indexes its posters in Visual History. Open `framediff ui` to review the new recordings.
 
 ## Check a build
 

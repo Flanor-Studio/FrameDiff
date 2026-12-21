@@ -22,6 +22,7 @@ from framediff import __version__
 from framediff.adapters import AdapterClient
 from framediff.catalog import Catalog
 from framediff.contracts import (
+    AdapterRequest,
     CaptureManifest,
     CommandResponse,
     ProjectConfig,
@@ -459,54 +460,105 @@ def handle_ui(args: argparse.Namespace) -> None:
 
 
 
+def _sync_assets(root, config, catalog, adapter) -> int:
+    if adapter.has_adapter:
+        response = adapter.assets()
+        if not response.ok or not response.supported:
+            raise ValueError(response.error or "Asset adapter failed")
+        assets = (response.data or {}).get("assets", [])
+    else:
+        assets = []
+        for folder in config.asset_roots:
+            for path in sorted((root / folder).rglob("*")):
+                if path.is_file():
+                    relative = path.relative_to(root).as_posix()
+                    assets.append({
+                        "id": relative, "path": relative, "type": path.suffix.lstrip("."),
+                        "dependencies": [],
+                        "metadata": {"filename": path.name, "size": path.stat().st_size},
+                    })
+    catalog.register_assets(assets)
+    return len(assets)
+
+
 def handle_assets(args: argparse.Namespace) -> None:
     """Handle asset indexing and full-text search."""
-    root, config, store, catalog = get_environment(args.project_dir)
-
+    root, config, _, catalog = get_environment(args.project_dir)
     if args.assets_subcommand == "search":
         results = catalog.search_assets(args.query, limit=args.limit)
-        resp = CommandResponse(
-            ok=True,
-            data={"query": args.query, "count": len(results), "results": results},
-        )
-        print_response(resp, exit_code=0)
+        print_response(CommandResponse(data={"query": args.query, "count": len(results), "results": results}))
+    adapter = AdapterClient(config, project_dir=root)
+    print_response(CommandResponse(data={"indexed_count": _sync_assets(root, config, catalog, adapter)}))
 
-    elif args.assets_subcommand in ("sync", "index"):
-        adapter = AdapterClient(config, project_dir=root)
-        assets_list: List[Dict[str, Any]] = []
 
-        if adapter.has_adapter:
-            ad_res = adapter.assets()
-            if not ad_res.ok or not ad_res.supported:
-                print_response(CommandResponse(ok=False, error=ad_res.error or "Asset adapter failed"), exit_code=1)
-            if ad_res.data:
-                assets_list = ad_res.data.get("assets", [])
+def handle_refresh(args: argparse.Namespace) -> None:
+    from framediff.replay import capture_replay, load_plan
+    from framediff.snapshot import infer_subject_meta, publish_snapshot_items
+
+    root, config, store, catalog = get_environment(args.project_dir)
+    adapter = AdapterClient(config, project_dir=root)
+    response = adapter.capabilities()
+    if not response.ok or not response.supported:
+        raise ValueError(response.error or "Adapter capabilities are required for refresh")
+    capabilities = response.data or {}
+    scenarios = capabilities.get("scenarios", [])
+    if not isinstance(scenarios, list) or not all(isinstance(name, str) and name.strip() for name in scenarios):
+        raise ValueError("Adapter scenarios must be a list of non-empty names")
+    scenarios = list(dict.fromkeys(name for name in scenarios if name != "replay"))
+    plan_path = root / "replay.json"
+    has_replay = plan_path.is_file()
+    if has_replay:
+        load_plan(plan_path)
+    if not scenarios and not has_replay:
+        raise ValueError("Refresh requires a scenario list from the adapter or a replay.json plan")
+
+    operations = capabilities.get("operations", [])
+    if "prepare" in operations:
+        logger.info("Preparing the project for capture")
+        prepared = adapter.invoke(AdapterRequest(operation="prepare"), timeout=900)
+        if not prepared.ok or not prepared.supported:
+            raise ValueError(prepared.error or "Adapter preparation failed")
+
+    captures = {}
+    errors = {}
+    for scenario in scenarios:
+        logger.info("Capturing %s", scenario)
+        capture_id = store.generate_capture_id(scenario)
+        manifest = CaptureManifest(capture_id=capture_id, scenario=scenario, project_id=config.project_id)
+        try:
+            publish_capture(store, catalog, adapter, manifest, timeout=900)
+        except (RuntimeError, ValueError, OSError) as exc:
+            errors[scenario] = str(exc)
         else:
-            # Fallback: scan asset_roots directly on filesystem
-            for root_dir in config.asset_roots:
-                root_path = root / root_dir
-                if root_path.is_dir():
-                    for p in sorted(root_path.rglob("*")):
-                        if p.is_file():
-                            rel = p.relative_to(root)
-                            assets_list.append({
-                                "id": str(rel),
-                                "path": str(rel),
-                                "type": p.suffix.lstrip("."),
-                                "dependencies": [],
-                                "metadata": {"filename": p.name, "size": p.stat().st_size},
-                            })
+            captures[scenario] = capture_id
 
-        catalog.register_assets(assets_list)
-        resp = CommandResponse(
-            ok=True,
-            data={"indexed_count": len(assets_list)},
-        )
-        print_response(resp, exit_code=0)
+    data: Dict[str, Any] = {"captures": captures, "failed_scenarios": errors}
+    if "assets" in operations:
+        data["indexed_assets"] = _sync_assets(root, config, catalog, adapter)
+    if has_replay:
+        logger.info("Capturing playable replay and indexing its posters")
+        replay = capture_replay(root, config, store, catalog)
+        items = []
+        for key, view in replay["views"].items():
+            relative = Path(view["screen"]) / f"{key}.png"
+            items.append({
+                **infer_subject_meta(relative),
+                "file_path": Path(view["poster_path"]),
+                "provenance": {"provider": "replay", "source": relative.as_posix()},
+            })
+        snapshot = publish_snapshot_items(root, config, store, catalog, items)
+        data.update(build=replay["build"], journeys=len(replay["journeys"]),
+                    replay_views=len(items), revision=snapshot["revision"])
 
-    else:
-        resp = CommandResponse(ok=False, error="Unknown assets subcommand")
-        print_response(resp, exit_code=1)
+    if "finish_refresh" in operations:
+        result = adapter.invoke(AdapterRequest(operation="finish_refresh", parameters=data), timeout=900)
+        if not result.ok or not result.supported:
+            print_response(CommandResponse(ok=False, data=data, error=result.error or "Refresh finalization failed"), exit_code=1)
+        data["reports"] = result.data
+
+    print_response(CommandResponse(ok=not errors, data=data,
+                                   error="Some scenarios failed to capture" if errors else None),
+                   exit_code=int(bool(errors)))
 
 
 # ---------------------------------------------------------------------------
@@ -545,6 +597,9 @@ def create_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--force", action="store_true", help="Overwrite existing capture settings in framediff.json")
     p_init.add_argument("--create-dir", action="store_true", help="Create the configured folder capture directory")
     p_init.add_argument("--json", action="store_true", help="Emit compact JSON response")
+
+    refresh_help = "Recapture adapter scenarios and playable replay, and refresh Visual History and assets"
+    subparsers.add_parser("refresh", help=refresh_help, description=refresh_help)
 
     # 2. snapshot
     p_snap = subparsers.add_parser("snapshot", help="Capture visual evidence from a folder/file or --web Playwright steps")
@@ -707,7 +762,7 @@ def main(argv: Optional[List[str]] = None) -> None:
     setup_logging(args.verbose)
 
     previous_sigterm = None
-    interruptible = (args.command in ("record", "capture", "assets", "replay", "inspect", "doctor", "snapshot")
+    interruptible = (args.command in ("record", "capture", "assets", "replay", "inspect", "doctor", "snapshot", "refresh")
                      or args.command == "history" and args.action == "pack-import")
     if interruptible and threading.current_thread() is threading.main_thread():
         def terminate(signum, frame):
@@ -887,6 +942,8 @@ def main(argv: Optional[List[str]] = None) -> None:
             else:
                 data = capture_replay(root, config, store, catalog, args.view)
             print_response(CommandResponse(data=data))
+        elif args.command == "refresh":
+            handle_refresh(args)
         elif args.command == "capture":
             _publish_command(args, from_adapter=True)
         elif args.command == "ingest":
