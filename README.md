@@ -7,7 +7,7 @@ FrameDiff is a local toolkit for capturing, browsing, and comparing game recordi
 Install FFmpeg and ffprobe. Install the release wheel or use `pip install '.[ui]'` from a source checkout.
 
 ```sh
-pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.5.0/framediff-0.5.0-py3-none-any.whl'
+pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.6.0/framediff-0.6.0-py3-none-any.whl'
 ```
 
 Run these commands in your game project on Linux.
@@ -26,6 +26,8 @@ You can also import existing video with `framediff ingest recording.mp4`. Import
 
 After a game change, run `framediff refresh` in the project directory. FrameDiff records the scenarios advertised by the adapter, syncs supported assets, and runs the journeys in `replay.json`. It publishes the playable replay and indexes its posters in Visual History. Open `framediff ui` to review the new recordings.
 
+Refresh shows numbered stages on stderr and a timed summary in the terminal. Use `framediff refresh --json` for the full result with capture IDs and report paths, or `framediff --quiet refresh --json` to suppress routine progress. Piped stdout contains JSON automatically.
+
 ## Check a build
 
 After recording comparable revisions, use the same subject keys across builds. Replace `main` with an indexed reference or revision.
@@ -42,9 +44,25 @@ See [agent commands and CI](docs/visual-history.md#agent-commands-and-ci) for ex
 
 The Inspector listens on localhost. Set `artifact_dir` in `observer.json` to choose where FrameDiff keeps its recordings and index.
 
-Run `framediff update` to install the latest stable [GitHub release](https://github.com/Flanor-Studio/FrameDiff/releases/latest) in your existing pip or uv tool installation. On Windows, run `python -m framediff.cli update` with the Python that runs FrameDiff so the launcher can be replaced.
-
 [Visual history](docs/visual-history.md) · [Playable replay](docs/playable-replay.md) · [Changelog](CHANGELOG.md)
+
+## Terminal and agent setup
+
+Run `framediff help` for the command list or `framediff help replay capture` for a nested command. FrameDiff uses terminal colors in Ghostty and other ANSI terminals. Set `NO_COLOR=1` for plain text or `FORCE_COLOR=1` to preserve color in diagnostics when redirected. `--verbose` adds debug output and tracebacks.
+
+Add the line for your shell to its startup configuration, or run it to enable Tab completion in the current session.
+
+| Shell | Setup |
+| --- | --- |
+| Bash or Zsh | `eval "$(framediff completion bash)"` |
+| Fish | `framediff completion fish \| source` |
+| PowerShell | `framediff completion powershell \| Out-String \| Invoke-Expression` |
+
+For Zsh, load completion after `compinit`. `framediff completion zsh` generates the same Bash/Zsh integration.
+
+Run `framediff --install` to install the bundled skill for agents FrameDiff detects through their command or user configuration. Select one with `framediff --install claude`, `framediff --install codex`, `framediff --install opencode`, or `framediff --install antigravity`. Use `framediff --install all` to install for all four.
+
+Run `framediff update` to install the latest stable release in your pip or uv tool installation and sync the FrameDiff skill for detected agents, even when the CLI is already current. Locally edited skills are preserved and reported as conflicts. On Windows, run `python -m framediff.cli update` with the Python that runs FrameDiff so the launcher can be replaced. [Stable GitHub release](https://github.com/Flanor-Studio/FrameDiff/releases/latest)
 
 ## Development and releases
 

@@ -60,6 +60,7 @@ jobs:
               assert os.environ["RELEASE_TAG"] == "v" + version, "Release tag and wheel version differ"
               assert "framediff/ui_dist/index.html" in names
               assert any(name.startswith("framediff/ui_dist/assets/") for name in names)
+              assert "framediff/skills/framediff/SKILL.md" in names
           (sdist,) = Path("release-dist").glob("*.tar.gz")
           with tarfile.open(sdist) as archive:
               assert all("node_modules" not in Path(name).parts for name in archive.getnames())

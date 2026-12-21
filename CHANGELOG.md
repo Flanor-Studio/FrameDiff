@@ -5,6 +5,19 @@ All notable changes to FrameDiff will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-21
+
+### Added
+
+- Add Tab completion for commands, flags, and choices in Bash, Zsh, Fish, and PowerShell.
+- Bundle a FrameDiff skill for Claude Code, Codex, OpenCode, and Antigravity. Use `framediff --install` for detected agents or name an agent explicitly.
+- Add grouped help, nested `framediff help` topics, terminal colors, and quiet and verbose logging.
+
+### Changed
+
+- Show numbered refresh stages and a timed terminal summary. Use `framediff refresh --json` for the full response with capture IDs and report paths.
+- Sync the FrameDiff skill for installed agents during `framediff update`, including when the CLI is already current. Preserve locally edited skills and report any conflicts.
+
 ## [0.5.0] - 2026-12-21
 
 ### Added
