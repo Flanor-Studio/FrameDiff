@@ -7,7 +7,7 @@ import sys
 from typing import Any, Dict, List, Optional
 
 
-class _Palette:
+class Palette:
     def __init__(self, enabled: bool):
         self.enabled = enabled
 
@@ -38,12 +38,15 @@ class _Palette:
         return self.wrap("35", text)
 
 
-def _use_color(color: Optional[bool] = None) -> bool:
+def use_color(color: Optional[bool] = None, *, stream=None) -> bool:
     if color is not None:
         return color
     if os.environ.get("NO_COLOR") is not None:
         return False
-    return bool(getattr(sys.stdout, "isatty", lambda: False)())
+    if os.environ.get("FORCE_COLOR") not in (None, "", "0"):
+        return True
+    stream = sys.stdout if stream is None else stream
+    return os.environ.get("TERM") != "dumb" and stream.isatty()
 
 
 def _short_rev(rev: Optional[str]) -> str:
@@ -94,7 +97,7 @@ def _format_item_detail(item: Dict[str, Any]) -> str:
 
 def format_status(data: Dict[str, Any], *, show_unchanged: bool = False, color: Optional[bool] = None) -> str:
     """Format `framediff status` output in a clean Git-like layout."""
-    p = _Palette(_use_color(color))
+    p = Palette(use_color(color))
     lines: List[str] = []
 
     rev = data.get("revision")
@@ -180,7 +183,7 @@ def format_status(data: Dict[str, Any], *, show_unchanged: bool = False, color: 
 
 def format_init(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
     """Format `framediff init` output for interactive terminals."""
-    p = _Palette(_use_color(color))
+    p = Palette(use_color(color))
     lines: List[str] = []
     detected = data.get("detected") or {}
 
@@ -208,7 +211,7 @@ def format_init(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
 
 def format_snapshot(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
     """Format `framediff snapshot` output including embedded status summary."""
-    p = _Palette(_use_color(color))
+    p = Palette(use_color(color))
     captured = data.get("captured") or []
     retired = data.get("retired") or []
     parts = [f"Captured {len(captured)} visual{'s' if len(captured) != 1 else ''}"]
@@ -226,7 +229,7 @@ def format_snapshot(data: Dict[str, Any], *, color: Optional[bool] = None) -> st
 
 def format_approve(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
     """Format `framediff approve` output."""
-    p = _Palette(_use_color(color))
+    p = Palette(use_color(color))
     lines: List[str] = []
 
     if data.get("retired"):
@@ -254,7 +257,7 @@ def format_approve(data: Dict[str, Any], *, color: Optional[bool] = None) -> str
 
 def format_diff(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
     """Format `framediff diff --human` output for single-subject or summary diff."""
-    p = _Palette(_use_color(color))
+    p = Palette(use_color(color))
     lines: List[str] = []
 
     if "items" in data and isinstance(data["items"], list):
@@ -293,4 +296,37 @@ def format_diff(data: Dict[str, Any], *, color: Optional[bool] = None) -> str:
             lines.append("  Pixels: " + " · ".join(parts))
         if pixels.get("within_tolerance"):
             lines.append(p.cyan("  Policy: within tolerance"))
+    return "\n".join(lines)
+
+
+def format_refresh(data: dict, elapsed: float, error: str | None) -> str:
+    p = Palette(use_color())
+    summary = [f"{len(data['captures'])} captured"]
+    if data["failed_scenarios"]:
+        summary.append(f"{len(data['failed_scenarios'])} failed")
+    if "indexed_assets" in data:
+        summary.append(f"{data['indexed_assets']} assets")
+    if "journeys" in data:
+        summary.append(f"{data['journeys']} journeys, {data['replay_views']} views")
+    title = p.red(error) if error else p.green("Refresh complete")
+    lines = [f"{title} {p.dim(f'({elapsed:.1f}s)')}", "  " + " · ".join(summary)]
+    if data.get("revision"):
+        lines.append(f"  Revision {_short_rev(data['revision'])}")
+    return "\n".join(lines)
+
+
+def format_skill_sync(data: dict) -> str:
+    p = Palette(use_color())
+    lines = []
+    if data.get("updated"):
+        lines.append(p.green(f"Updated FrameDiff {data['previous_version']} → {data['version']}"))
+    elif "version" in data:
+        lines.append(f"FrameDiff {data['version']} is up to date")
+    if not data["skills"]:
+        lines.append("No supported agents detected. Run framediff --install AGENT to select one.")
+    for agent, result in data["skills"].items():
+        status = result["status"]
+        label = p.red(status) if status == "error" else p.green(status)
+        detail = " · ".join(result[key] for key in ("path", "error") if key in result)
+        lines.append(f"  {agent:<11} {label}  {detail}")
     return "\n".join(lines)

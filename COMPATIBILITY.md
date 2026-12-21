@@ -13,7 +13,7 @@ FrameDiff adheres to [Semantic Versioning 2.0.0](https://semver.org/).
 ## Interface Contracts & Schemas
 
 ### 1. CLI Envelope & Exit Codes
-- CLI JSON output adheres to `schema_version: 1`. On an interactive terminal, `init`, `snapshot`, `status`, and `approve` use a human-readable format unless `--json` is set. Redirected and piped output from these commands is JSON.
+- CLI JSON output adheres to `schema_version: 1`. On an interactive terminal, `init`, `snapshot`, `status`, `approve`, `refresh`, `update`, and `--install` use a human-readable format unless `--json` is set. Redirected and piped output from these commands is JSON.
 - Standard keys (`schema_version`, `ok`, `data`, `error`) maintain consistent types.
 - Success exits with return code 0; structured validation errors or operational failures return non-zero codes with actionable error details.
 

@@ -2,6 +2,7 @@
 
 import json
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -212,9 +213,76 @@ def test_refresh_adapter_scenarios_and_hooks(mock_project):
     assert list(data["captures"]) == ["city"]
     assert data["indexed_assets"] > 0
     assert data["reports"]["verified"]
+    assert re.findall(r"\[\d+/\d+\] [^\n]+", result.stderr) == [
+        "[1/4] Prepare the project for capture",
+        "[2/4] Capture city",
+        "[3/4] Sync assets",
+        "[4/4] Publish review reports",
+    ]
 
 
 def test_refresh_requires_a_capture_source(mock_project):
     result = run_gobs("refresh", cwd=mock_project)
     assert result.returncode == 1
     assert "scenario list" in json.loads(result.stdout)["error"]
+
+
+def test_command_help_and_completion(mock_project):
+    root = run_gobs("help", cwd=mock_project)
+    assert root.returncode == 0 and "refresh" in root.stdout and "--install" in root.stdout
+    assert run_gobs(cwd=mock_project).stdout == root.stdout
+    assert run_gobs("--json", cwd=mock_project).returncode == 2
+    nested = run_gobs("help", "assets", "search", cwd=mock_project)
+    assert nested.returncode == 0 and "--limit" in nested.stdout
+    unknown = run_gobs("help", "unknown", cwd=mock_project)
+    assert unknown.returncode == 2 and "unknown command" in unknown.stderr
+    for shell in ("bash", "zsh", "fish", "powershell"):
+        completion = run_gobs("completion", shell, cwd=mock_project)
+        assert completion.returncode == 0 and "framediff" in completion.stdout
+
+
+def test_install_and_resync_agent_skills(tmp_path, monkeypatch):
+    from framediff import agent_skills
+
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.setenv("USERPROFILE", str(tmp_path))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "config"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "claude"))
+    monkeypatch.setenv("CODEX_HOME", str(tmp_path / "codex"))
+    monkeypatch.setattr(agent_skills.shutil, "which", lambda name: "/bin/codex" if name == "codex" else None)
+    assert list(agent_skills.sync_skills()) == ["codex"]
+
+    (tmp_path / ".gemini/antigravity-cli").mkdir(parents=True)
+    assert list(agent_skills.sync_skills()) == ["codex", "antigravity"]
+    opencode = tmp_path / "config/opencode/skills/framediff/SKILL.md"
+    opencode.parent.mkdir(parents=True)
+    opencode.write_bytes((Path(agent_skills.__file__).parent / agent_skills.SKILL_PATH).read_bytes())
+    installed = run_gobs("--install", "all", "--json", cwd=tmp_path)
+    assert installed.returncode == 0, installed.stderr
+    skills = json.loads(installed.stdout)["data"]["skills"]
+    assert list(skills) == list(agent_skills.AGENTS)
+    assert skills["codex"]["status"] == "current"
+    assert skills["opencode"]["status"] == "updated"
+    assert Path(skills["opencode"]["path"]) == opencode
+    assert Path(skills["antigravity"]["path"]) == tmp_path / ".gemini/config/skills/framediff/SKILL.md"
+    claude = Path(skills["claude"]["path"])
+    claude.write_text("local edits", encoding="utf-8")
+
+    synced = agent_skills.sync_skills(content=b"new release skill\n")
+    assert synced["claude"]["status"] == "error"
+    assert claude.read_text(encoding="utf-8") == "local edits"
+    for agent in ("codex", "opencode", "antigravity"):
+        assert synced[agent]["status"] == "updated"
+        assert Path(synced[agent]["path"]).read_bytes().startswith(b"new release skill\n")
+
+    codex = Path(skills["codex"]["path"])
+    write_bytes = Path.write_bytes
+
+    def edit_during_staging(path, data):
+        write_bytes(codex, b"concurrent edit")
+        return write_bytes(path, data)
+
+    monkeypatch.setattr(Path, "write_bytes", edit_during_staging)
+    result = agent_skills.sync_skills("codex", content=b"another release skill\n")
+    assert result["codex"]["status"] == "error"
+    assert codex.read_bytes() == b"concurrent edit"
