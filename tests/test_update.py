@@ -6,6 +6,7 @@ import subprocess
 from types import SimpleNamespace
 from urllib.parse import urlparse
 from urllib.request import url2pathname
+from zipfile import ZipFile
 
 import pytest
 
@@ -15,6 +16,7 @@ from framediff.cli import main
 
 @pytest.mark.parametrize("current,manager,expected_exit", [
     ("0.2.0", "pip", 0),
+    ("0.2.0", "skill_conflict", 0),
     ("0.10.0", "pip", 0),
     ("0.2.0rc1", "pip", 0),
     ("0.1.0", "pip", 0),
@@ -30,7 +32,11 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
     tag = "v0.2.0"
     wheel = "framediff-0.2.0-py3-none-any.whl"
     url = f"https://github.com/{update.REPOSITORY}/releases/download/{tag}/{wheel}"
-    contents = b"wheel bytes"
+    skill = b"new release skill\n"
+    buffer = io.BytesIO()
+    with ZipFile(buffer, "w") as archive:
+        archive.writestr(f"framediff/{update.SKILL_PATH}", skill)
+    contents = buffer.getvalue()
     digest = sha256(contents).hexdigest()
     release = {"tag_name": tag, "assets": [{
         "name": wheel,
@@ -47,6 +53,15 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
 
     monkeypatch.setattr(update, "urlopen", open_release)
     monkeypatch.setattr(update, "__version__", current)
+    synced = []
+
+    def sync_skills(*, content=None):
+        synced.append(content)
+        if manager == "skill_conflict":
+            return {"codex": {"status": "error", "error": "Skill has local changes"}}
+        return {"codex": {"status": "updated"}}
+
+    monkeypatch.setattr(update, "sync_skills", sync_skills)
     if manager == "too_large":
         monkeypatch.setattr(update, "MAX_WHEEL_BYTES", len(contents) - 1)
     prefix = tmp_path / "framediff"
@@ -84,8 +99,15 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
     assert exc.value.code == expected_exit
     response = json.loads(capsys.readouterr().out)
     assert response["ok"] == (expected_exit == 0)
+    if expected_exit:
+        assert synced == []
     if current in ("0.2.0", "0.10.0"):
         assert not calls and response["data"]["version"] == current and not response["data"]["updated"]
+        assert synced == [None]
+        if manager == "skill_conflict":
+            assert response["warnings"] == ["codex: Skill has local changes"]
+        else:
+            assert response["data"]["skills"]["codex"]["status"] == "updated"
     elif not expected_exit:
         command = (["/usr/bin/uv", "tool", "install", "--force", "--python", str(base_python), "--with", "mcp>=1.9,<2"]
                    if manager == "uv" else ["python", "-m", "pip", "install", "--upgrade"])
@@ -94,7 +116,9 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
         assert downloaded.exists() == (manager == "uv")
         if manager == "uv":
             assert not downloaded.is_relative_to(prefix)
-        assert response["data"] == {"previous_version": current, "version": "0.2.0", "updated": True}
+        assert synced == [skill]
+        assert response["data"] == {"previous_version": current, "version": "0.2.0", "updated": True,
+                                    "skills": {"codex": {"status": "updated"}}}
     elif manager in ("bad_digest", "bad_download", "too_large", "malformed_assets", "missing_uv"):
         assert not calls
 

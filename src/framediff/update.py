@@ -4,6 +4,7 @@ from hashlib import sha256
 import importlib.metadata
 import importlib.util
 import json
+import logging
 import os
 from pathlib import Path
 import re
@@ -14,14 +15,17 @@ import sys
 from tempfile import TemporaryDirectory
 from urllib.request import Request, HTTPRedirectHandler, build_opener
 from urllib.parse import urlsplit
+from zipfile import BadZipFile, ZipFile
 
 from packaging.version import Version
 
 from . import __version__
+from .agent_skills import SKILL_PATH, sync_skills
 
 
 REPOSITORY = "Flanor-Studio/FrameDiff"
 MAX_WHEEL_BYTES = 100 * 1024 * 1024
+logger = logging.getLogger(__name__)
 
 
 class HTTPSRedirectHandler(HTTPRedirectHandler):
@@ -35,6 +39,7 @@ urlopen = build_opener(HTTPSRedirectHandler()).open
 
 
 def update() -> dict:
+    logger.info("Checking for a FrameDiff release")
     request = Request(f"https://api.github.com/repos/{REPOSITORY}/releases/latest",
                       headers={"Accept": "application/vnd.github+json"})
     with urlopen(request, timeout=15) as response:
@@ -48,6 +53,7 @@ def update() -> dict:
     current = __version__
     result = dict(previous_version=current, version=current, updated=False)
     if Version(version) <= Version(current):
+        result["skills"] = sync_skills()
         return result
 
     wheel = f"framediff-{version}-py3-none-any.whl"
@@ -85,6 +91,7 @@ def update() -> dict:
             raise ValueError("uv not found on system PATH")
         cache.mkdir(exist_ok=True)
     with TemporaryDirectory(dir=cache) as stage:
+        logger.info("Downloading FrameDiff %s", version)
         downloaded = Path(stage) / wheel
         hasher = sha256()
         size = 0
@@ -118,5 +125,13 @@ def update() -> dict:
                 command.append("--user")
             cwd = package_dir.parent
         requirement = f"framediff{extras} @ {verified_wheel.as_uri()}"
+        logger.info("Installing FrameDiff %s", version)
         subprocess.run([*command, requirement], env=env, cwd=cwd, stdout=sys.stderr, check=True)
-    return dict(previous_version=current, version=version, updated=True)
+        try:
+            with ZipFile(verified_wheel) as archive:
+                content = archive.read(f"framediff/{SKILL_PATH}")
+        except (BadZipFile, KeyError, OSError):
+            skills = {"bundle": {"status": "error", "error": f"Release {tag} is missing the bundled FrameDiff skill"}}
+        else:
+            skills = sync_skills(content=content)
+    return dict(previous_version=current, version=version, updated=True, skills=skills)

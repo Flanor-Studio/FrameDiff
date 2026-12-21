@@ -1,7 +1,4 @@
-"""CLI entry point for FrameDiff.
-
-All outputs are compact JSON on stdout, diagnostic messages on stderr.
-"""
+"""FrameDiff terminal commands and machine-readable responses."""
 
 from __future__ import annotations
 
@@ -13,13 +10,16 @@ from pathlib import Path
 import socket
 import signal
 import threading
-from subprocess import CalledProcessError
 import sys
+from time import monotonic
 from typing import Any, Dict, List, Optional, Tuple
 import webbrowser
 
+from argcomplete import autocomplete, shellcode
+
 from framediff import __version__
 from framediff.adapters import AdapterClient
+from framediff.agent_skills import AGENTS, sync_skills
 from framediff.catalog import Catalog
 from framediff.contracts import (
     AdapterRequest,
@@ -28,6 +28,7 @@ from framediff.contracts import (
     ProjectConfig,
     SelectionError,
 )
+from framediff.formatters import Palette, format_refresh, format_skill_sync, use_color
 from framediff.media import check_ffmpeg
 from framediff.publication import (
     SidecarValidationError, audit_captures, publish_capture, publish_ingest, reindex_captures,
@@ -51,20 +52,36 @@ from framediff.store import (
 logger = logging.getLogger("framediff")
 
 
-def setup_logging(verbose: bool = False) -> None:
+class TerminalLogFormatter(logging.Formatter):
+    def __init__(self, *, verbose: bool, color: bool):
+        super().__init__("%(asctime)s  %(name)s  %(message)s" if verbose else "%(message)s", datefmt="%H:%M:%S")
+        self.palette = Palette(color)
+
+    def format(self, record: logging.LogRecord) -> str:
+        paint = self.palette.cyan
+        if record.levelno >= logging.ERROR:
+            paint = self.palette.red
+        elif record.levelno >= logging.WARNING:
+            paint = self.palette.yellow
+        elif record.levelno < logging.INFO:
+            paint = self.palette.dim
+        label = {"INFO": "info", "WARNING": "warn", "ERROR": "error"}.get(record.levelname, record.levelname.lower())
+        return f"{paint(label.ljust(5))}  {super().format(record)}"
+
+
+def setup_logging(verbose: bool = False, quiet: bool = False) -> None:
     """Configure stderr logging."""
-    level = logging.DEBUG if verbose else logging.INFO
+    level = logging.DEBUG if verbose else logging.WARNING if quiet else logging.INFO
     handler = logging.StreamHandler(sys.stderr)
-    handler.setFormatter(logging.Formatter("[framediff] %(levelname)s: %(message)s"))
+    handler.setFormatter(TerminalLogFormatter(verbose=verbose, color=use_color(stream=sys.stderr)))
     root_logger = logging.getLogger()
     root_logger.setLevel(level)
     root_logger.handlers = [handler]
 
 
-def print_response(response: CommandResponse, exit_code: int = 0) -> None:
-    """Print compact JSON to stdout and exit."""
-    # Use json.dumps without extra indentation for compact machine output
-    sys.stdout.write(response.model_dump_json(exclude_none=True) + "\n")
+def print_response(response: CommandResponse, exit_code: int = 0, *, human: str | None = None) -> None:
+    """Write the result to stdout and exit."""
+    sys.stdout.write((response.model_dump_json(exclude_none=True) if human is None else human) + "\n")
     sys.stdout.flush()
     sys.exit(exit_code)
 
@@ -495,6 +512,7 @@ def handle_refresh(args: argparse.Namespace) -> None:
     from framediff.replay import capture_replay, load_plan
     from framediff.snapshot import infer_subject_meta, publish_snapshot_items
 
+    started = monotonic()
     root, config, store, catalog = get_environment(args.project_dir)
     adapter = AdapterClient(config, project_dir=root)
     response = adapter.capabilities()
@@ -513,8 +531,16 @@ def handle_refresh(args: argparse.Namespace) -> None:
         raise ValueError("Refresh requires a scenario list from the adapter or a replay.json plan")
 
     operations = capabilities.get("operations", [])
+    total = len(scenarios) + has_replay + sum(op in operations for op in ("prepare", "assets", "finish_refresh"))
+    current = 0
+
+    def stage(message: str, *values) -> None:
+        nonlocal current
+        current += 1
+        logger.info(f"[{current}/{total}] {message}", *values)
+
     if "prepare" in operations:
-        logger.info("Preparing the project for capture")
+        stage("Prepare the project for capture")
         prepared = adapter.invoke(AdapterRequest(operation="prepare"), timeout=900)
         if not prepared.ok or not prepared.supported:
             raise ValueError(prepared.error or "Adapter preparation failed")
@@ -522,21 +548,23 @@ def handle_refresh(args: argparse.Namespace) -> None:
     captures = {}
     errors = {}
     for scenario in scenarios:
-        logger.info("Capturing %s", scenario)
+        stage("Capture %s", scenario)
         capture_id = store.generate_capture_id(scenario)
         manifest = CaptureManifest(capture_id=capture_id, scenario=scenario, project_id=config.project_id)
         try:
             publish_capture(store, catalog, adapter, manifest, timeout=900)
         except (RuntimeError, ValueError, OSError) as exc:
             errors[scenario] = str(exc)
+            logger.warning("Capture %s failed: %s", scenario, exc)
         else:
             captures[scenario] = capture_id
 
     data: Dict[str, Any] = {"captures": captures, "failed_scenarios": errors}
     if "assets" in operations:
+        stage("Sync assets")
         data["indexed_assets"] = _sync_assets(root, config, catalog, adapter)
     if has_replay:
-        logger.info("Capturing playable replay and indexing its posters")
+        stage("Capture playable replay and index posters")
         replay = capture_replay(root, config, store, catalog)
         items = []
         for key, view in replay["views"].items():
@@ -550,47 +578,110 @@ def handle_refresh(args: argparse.Namespace) -> None:
         data.update(build=replay["build"], journeys=len(replay["journeys"]),
                     replay_views=len(items), revision=snapshot["revision"])
 
+    error = "Some scenarios failed to capture" if errors else None
     if "finish_refresh" in operations:
+        stage("Publish review reports")
         result = adapter.invoke(AdapterRequest(operation="finish_refresh", parameters=data), timeout=900)
         if not result.ok or not result.supported:
-            print_response(CommandResponse(ok=False, data=data, error=result.error or "Refresh finalization failed"), exit_code=1)
-        data["reports"] = result.data
+            error = result.error or "Refresh finalization failed"
+        else:
+            data["reports"] = result.data
 
-    print_response(CommandResponse(ok=not errors, data=data,
-                                   error="Some scenarios failed to capture" if errors else None),
-                   exit_code=int(bool(errors)))
+    human = format_refresh(data, monotonic() - started, error) if sys.stdout.isatty() and not args.json else None
+    print_response(CommandResponse(ok=error is None, data=data, error=error), int(error is not None), human=human)
 
 
 # ---------------------------------------------------------------------------
 # CLI Parser Setup
 # ---------------------------------------------------------------------------
 
-CORE_COMMANDS = ("init", "snapshot", "record", "status", "diff", "approve", "ui")
-
-CLI_DESCRIPTION = "FrameDiff — Git-like visual diffing, review, and live Inspector."
-
-CLI_EPILOG = """Advanced / Legacy commands (run `framediff <command> --help` for details):
-  Visual history:  history, changes, verify, find, search, map, neighbors, evidence, observe
-  Playable routes: replay
-  Capture & media: capture, ingest, overview, frame, crop, clip, audio, inspect, compare, assets
-  Tools & setup:   mcp, doctor, reindex, update"""
+COMMAND_GROUPS = {
+    "Capture and review": ("init", "refresh", "snapshot", "record", "status", "diff", "approve", "ui"),
+    "Visual history": ("history", "changes", "verify", "search", "map", "neighbors", "evidence", "observe"),
+    "Replay and media": ("replay", "capture", "ingest", "overview", "frame", "crop", "clip", "audio", "inspect", "compare", "assets"),
+    "Tools and setup": ("doctor", "reindex", "mcp", "update", "completion", "help"),
+}
 
 
-def create_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
+class HelpFormatter(argparse.RawDescriptionHelpFormatter):
+    def start_section(self, heading):
+        super().start_section(Palette(use_color()).cyan(heading) if heading else heading)
+
+
+class CommandMenu(argparse._SubParsersAction):
+    def add_parser(self, name, **kwargs):
+        if kwargs.get("help") == argparse.SUPPRESS:
+            kwargs["help"] = kwargs.get("description")
+        kwargs.setdefault("description", kwargs.get("help"))
+        return super().add_parser(name, **kwargs)
+
+
+class CLIParser(argparse.ArgumentParser):
+    command_menu = None
+
+    def __init__(self, *args, formatter_class=HelpFormatter, **kwargs):
+        if sys.version_info >= (3, 14):
+            kwargs.setdefault("color", False)
+        super().__init__(*args, formatter_class=formatter_class, **kwargs)
+        self.register("action", "parsers", CommandMenu)
+
+    def format_help(self) -> str:
+        if self.command_menu is None:
+            return super().format_help()
+        formatter = self._get_formatter()
+        formatter.add_usage(self.usage, self._actions, self._mutually_exclusive_groups)
+        formatter.add_text(self.description)
+        # argparse exposes subcommand descriptions through its help actions.
+        actions = {action.dest: action for action in self.command_menu._choices_actions}
+        for heading, commands in COMMAND_GROUPS.items():
+            formatter.start_section(heading)
+            formatter.add_arguments(actions[command] for command in commands)
+            formatter.end_section()
+        formatter.start_section("Global options")
+        formatter.add_arguments(action for action in self._actions if action.option_strings)
+        formatter.end_section()
+        formatter.add_text(self.epilog)
+        return formatter.format_help()
+
+
+def command_parser(parser: CLIParser, topic: list[str]) -> CLIParser:
+    for name in topic:
+        commands = next((action.choices for action in parser._actions
+                         if isinstance(action, argparse._SubParsersAction)), {})
+        if name not in commands:
+            parser.error(f"unknown command {name!r}. Run '{parser.prog} --help' to see available commands.")
+        parser = commands[name]
+    return parser
+
+
+def create_parser() -> CLIParser:
+    parser = CLIParser(
         prog="framediff",
-        description=CLI_DESCRIPTION,
-        epilog=CLI_EPILOG,
-        formatter_class=argparse.RawDescriptionHelpFormatter,
+        description="Capture, compare, and review game or app visuals.",
+        epilog="""Examples
+  framediff refresh                Capture adapter scenarios and replay
+  framediff status --json          Read visual review state in a script
+  framediff help replay capture    See options for a nested command
+  framediff --install codex        Install the FrameDiff skill for Codex""",
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
-    parser.add_argument("--verbose", "-v", action="store_true", help="Enable verbose stderr output")
+    logging_options = parser.add_mutually_exclusive_group()
+    logging_options.add_argument("--verbose", "-v", action="store_true", help="Show debug logs and tracebacks on stderr")
+    logging_options.add_argument("--quiet", "-q", action="store_true", help="Suppress FrameDiff progress messages")
     parser.add_argument("--project-dir", "--project", dest="project_dir", help="Explicit project directory path")
+    parser.add_argument("--json", dest="global_json", action="store_true", help="Print the machine-readable result")
+    parser.add_argument("--install", nargs="?", const="auto", metavar="AGENT", choices=("auto", *AGENTS, "all"),
+                        help="Install the agent skill for detected agents, claude, codex, opencode, antigravity, or all")
 
-    subparsers = parser.add_subparsers(dest="command", required=True, metavar="<command>")
+    subparsers = parser.add_subparsers(dest="command", metavar="COMMAND", parser_class=CLIParser)
+    parser.command_menu = subparsers
+    help_parser = subparsers.add_parser("help", help="Show help for a command or subcommand")
+    help_parser.add_argument("topic", nargs="*", metavar="COMMAND", help="Command path to look up")
+    completion = subparsers.add_parser("completion", help="Print shell setup for Tab completion")
+    completion.add_argument("shell", choices=("bash", "zsh", "fish", "powershell"), help="Shell to configure")
 
     # 1. init
-    p_init = subparsers.add_parser("init", help="Initialize framediff.json (or migrate legacy config) & detect stack")
+    p_init = subparsers.add_parser("init", help="Initialize or migrate a FrameDiff project")
     p_init.add_argument("--template", choices=["web", "folder", "desktop"], help="Capture template to scaffold")
     p_init.add_argument("--url", help="Base URL for web capture template (e.g. http://localhost:5173)")
     p_init.add_argument("--dir", dest="source_dir", help="Capture folder path for folder template")
@@ -598,11 +689,11 @@ def create_parser() -> argparse.ArgumentParser:
     p_init.add_argument("--create-dir", action="store_true", help="Create the configured folder capture directory")
     p_init.add_argument("--json", action="store_true", help="Emit compact JSON response")
 
-    refresh_help = "Recapture adapter scenarios and playable replay, and refresh Visual History and assets"
-    subparsers.add_parser("refresh", help=refresh_help, description=refresh_help)
+    refresh = subparsers.add_parser("refresh", help="Recapture scenarios and replay, then sync visual evidence")
+    refresh.add_argument("--json", action="store_true", help="Print the machine-readable result")
 
     # 2. snapshot
-    p_snap = subparsers.add_parser("snapshot", help="Capture visual evidence from a folder/file or --web Playwright steps")
+    p_snap = subparsers.add_parser("snapshot", help="Capture evidence from files or Playwright steps")
     p_snap.add_argument("path", nargs="?", type=Path, help="Folder or image/video file to snapshot")
     p_snap.add_argument("--web", action="store_true", help="Run built-in Playwright web capture from framediff.json")
     p_snap.add_argument("--url", help="Override capture.base_url for --web capture")
@@ -643,7 +734,6 @@ def create_parser() -> argparse.ArgumentParser:
     p_ui.add_argument("--port", type=int, default=None, help="Local port to bind")
     p_ui.add_argument("--no-open", action="store_true", help="Do not open browser automatically")
 
-    # Advanced / Legacy commands (kept 100% functional, suppressed from primary subcommand list)
     subparsers.add_parser("mcp", help=argparse.SUPPRESS, description="Serve local evidence tools over stdio with the optional mcp package")
     verify = subparsers.add_parser("verify", help=argparse.SUPPRESS, description="Check indexed evidence against a revision or first parent")
     verify.add_argument("--against")
@@ -652,7 +742,8 @@ def create_parser() -> argparse.ArgumentParser:
     verify.add_argument("--html", type=Path, help="Write a new standalone evidence report")
     verify.add_argument("--fail-on", nargs="+", choices=["changed", "missing", "new", "none"],
                         default=["changed", "missing", "new"])
-    subparsers.add_parser("update", help=argparse.SUPPRESS, description="Install the latest stable FrameDiff release")
+    update = subparsers.add_parser("update", help="Update FrameDiff and sync skills for installed agents")
+    update.add_argument("--json", action="store_true", help="Print the machine-readable result")
 
     # framediff doctor
     p_doctor = subparsers.add_parser("doctor", help=argparse.SUPPRESS, description="Check configuration, FFmpeg, and adapter capabilities")
@@ -744,22 +835,29 @@ def create_parser() -> argparse.ArgumentParser:
     p_ast_search.add_argument("--limit", type=int, default=50, help="Max search results")
     p_ast_sync = ast_subs.add_parser("sync", help="Sync assets from adapter or disk into catalog")
 
-    # Keep only the 7 core commands visible in the top-level subcommands help list
-    subparsers._choices_actions = [
-        action for action in subparsers._choices_actions if action.dest in CORE_COMMANDS
-    ]
-    subparsers._choices_actions.sort(key=lambda a: CORE_COMMANDS.index(a.dest))
-
     return parser
 
 
 def main(argv: Optional[List[str]] = None) -> None:
     """Main CLI execution."""
     parser = create_parser()
-    args = parser.parse_args(argv)
+    autocomplete(parser)
+    arguments = sys.argv[1:] if argv is None else argv
+    args = parser.parse_args(arguments)
+    args.json = args.global_json or getattr(args, "json", False)
+    if args.install and args.command:
+        parser.error("--install cannot be combined with a command")
+    if args.command is None and not args.install and arguments:
+        parser.error("provide a command or use --install to install an agent skill")
+    if args.command == "help" or not arguments:
+        command_parser(parser, getattr(args, "topic", [])).print_help()
+        return
+    if args.command == "completion":
+        sys.stdout.write(shellcode([parser.prog], shell=args.shell))
+        return
     if args.command == "approve" and args.retire and (args.all or args.subjects):
         parser.error("--retire cannot be combined with --all or subjects")
-    setup_logging(args.verbose)
+    setup_logging(args.verbose, args.quiet)
 
     previous_sigterm = None
     interruptible = (args.command in ("record", "capture", "assets", "replay", "inspect", "doctor", "snapshot", "refresh")
@@ -769,7 +867,20 @@ def main(argv: Optional[List[str]] = None) -> None:
             raise SystemExit(128 + signum)
         previous_sigterm = signal.signal(signal.SIGTERM, terminate)
     try:
-        if args.command == "init":
+        if args.install or args.command == "update":
+            if args.install:
+                result = {"skills": sync_skills(args.install)}
+            else:
+                from framediff.update import update
+
+                result = update()
+            warnings = [f"{agent}: {entry['error']}" for agent, entry in result["skills"].items()
+                        if entry["status"] == "error"]
+            error = "Some agent skills could not be synced" if args.install and warnings else None
+            human = format_skill_sync(result) if sys.stdout.isatty() and not args.json else None
+            print_response(CommandResponse(ok=error is None, data=result, error=error, warnings=warnings),
+                           int(error is not None), human=human)
+        elif args.command == "init":
             from framediff.formatters import format_init
             from framediff.init_wizard import run_init
 
@@ -871,14 +982,6 @@ def main(argv: Optional[List[str]] = None) -> None:
             sys.stdout.write(format_approve(result) + "\n")
             sys.stdout.flush()
             sys.exit(0)
-        elif args.command == "update":
-            from framediff.update import update
-
-            try:
-                result = update()
-            except (OSError, ValueError, CalledProcessError) as exc:
-                print_response(CommandResponse(ok=False, error=str(exc)), exit_code=1)
-            print_response(CommandResponse(data=result))
         elif args.command == "history" and args.action == "restore":
             from framediff.history_maintenance import restore_project
 
@@ -915,7 +1018,7 @@ def main(argv: Optional[List[str]] = None) -> None:
                     exit_code = 1
                 else:
                     exit_code = 0
-                if args.command == "diff" and getattr(args, "human", False):
+                if args.command == "diff" and args.human and not args.json:
                     from framediff.formatters import format_diff
                     sys.stdout.write(format_diff(result) + "\n")
                     sys.stdout.flush()
@@ -971,13 +1074,13 @@ def main(argv: Optional[List[str]] = None) -> None:
         else:
             resp = CommandResponse(ok=False, error=f"Unknown command: {args.command}")
             print_response(resp, exit_code=1)
+    except KeyboardInterrupt:
+        logger.warning("Interrupted")
+        sys.exit(130)
     except Exception as e:
-        logger.exception("Unexpected error during execution: %s", e)
-        human_error_cmd = (args.command in ("init", "snapshot", "status", "approve")
-                           and sys.stdout.isatty() and not args.json)
-        if human_error_cmd:
-            sys.stderr.write(f"Error: {e}\n")
-            sys.stderr.flush()
+        logger.error("%s", e, exc_info=args.verbose)
+        if (args.install or args.command in ("init", "snapshot", "status", "approve", "refresh", "update")) and (
+                sys.stdout.isatty() and not args.json):
             sys.exit(1)
         resp = CommandResponse(ok=False, error=str(e))
         print_response(resp, exit_code=1)
