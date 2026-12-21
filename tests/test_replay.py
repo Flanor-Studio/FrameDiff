@@ -19,6 +19,9 @@ import shutil
 import sys
 
 request = json.load(sys.stdin)
+if request["operation"] == "capabilities":
+    print(json.dumps(dict(operation="capabilities", data=dict(scenarios=["replay"]))))
+    sys.exit()
 assert request["scenario"] == "replay"
 output = Path(request["output_dir"])
 shutil.copyfile(Path("recording.mp4"), output / "video.mp4")
@@ -103,3 +106,17 @@ print(json.dumps(dict(ok=True, operation=request["operation"])))
     failure = framediff("capture", success=False)
     assert "expected active=False, observed True" in failure["error"]
     assert framediff("show")["data"] == first
+
+    declaration["views"]["level"]["state"]["active"] = True
+    plan.write_text(json.dumps(declaration))
+    result = subprocess.run(
+        [sys.executable, "-m", "framediff.cli", "--project", str(mock_project), "refresh"],
+        capture_output=True, text=True,
+    )
+    assert result.returncode == 0, result.stdout
+    refreshed = json.loads(result.stdout)["data"]
+    assert refreshed["captures"] == {}
+    assert refreshed["replay_views"] == 2
+    assert refreshed["journeys"] == 1
+    assert refreshed["revision"]
+    assert framediff("show", "level")["data"]["capture_id"] != level["capture_id"]

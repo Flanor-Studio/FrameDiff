@@ -2,6 +2,12 @@
 
 A replay is a collection of game views connected by recorded player inputs. The Inspector serves captured screenshots and transition clips, and the CLI returns the same graph with shareable links. Every recorded journey is available as a continuous source video. Each view is a specific game state, so the same screen can have separate entries for different tabs, progress, or settings. Browser playback supports the recorded actions for that state.
 
+## Refresh a project
+
+Run `framediff refresh` after changing the game. The adapter's `capabilities` response can list scenario names in `data.scenarios`. FrameDiff captures each name once and reserves `replay` for the journeys in the project's `replay.json`. A project can supply either source or both. Replay posters use `screen/view-id` as their Visual History keys. Approvals remain a separate review step.
+
+Adapters can advertise optional operations in `data.operations`. FrameDiff calls `prepare` once before recording, `assets` to update the asset catalog and `finish_refresh` after publication for project-specific reports. The final hook receives the refresh summary in `parameters`, including the `captures` map from scenario names to capture IDs and `failed_scenarios` with any errors. A failed scenario produces a nonzero exit code while successful captures remain available.
+
 ## Open a published replay
 
 Open **Visual map** in the Inspector to see **Recorded routes** for the active project. The graph starts at the game's recorded starting view and shows the actions that connect saved states, including return paths. Select a screenshot to open that state in Replay, or select an action label to play its transition and land at the destination. If the browser pauses autoplay, press **Play** in the video controls.

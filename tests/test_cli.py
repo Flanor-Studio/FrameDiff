@@ -189,3 +189,32 @@ def test_approve_rejects_retire_with_approval_subjects(mock_project):
     response = run_gobs("approve", "game", "--retire", "other", cwd=mock_project)
     assert response.returncode == 2
     assert "--retire" in response.stderr
+
+
+def test_refresh_adapter_scenarios_and_hooks(mock_project):
+    adapter = mock_project / "devtools/mock_adapter.py"
+    adapter.write_text(adapter.read_text().replace(
+        '"operations": ["capabilities",',
+        '"scenarios": ["city", "city", "replay"], "operations": ["prepare", "finish_refresh", "capabilities",',
+    ).replace('    elif op == "capture":', """
+    elif op == "prepare":
+        Path("ready").touch()
+        resp = dict(operation=op)
+    elif op == "finish_refresh":
+        assert list(req["parameters"]["captures"]) == ["city"]
+        resp = dict(operation=op, data={"verified": True})
+    elif op == "capture":
+        assert Path("ready").exists()
+"""))
+    result = run_gobs("refresh", cwd=mock_project)
+    assert result.returncode == 0, result.stdout
+    data = json.loads(result.stdout)["data"]
+    assert list(data["captures"]) == ["city"]
+    assert data["indexed_assets"] > 0
+    assert data["reports"]["verified"]
+
+
+def test_refresh_requires_a_capture_source(mock_project):
+    result = run_gobs("refresh", cwd=mock_project)
+    assert result.returncode == 1
+    assert "scenario list" in json.loads(result.stdout)["error"]
