@@ -4,11 +4,13 @@ FrameDiff is a local toolkit for capturing, browsing, and comparing game recordi
 
 ## Quick start
 
-Install FFmpeg and ffprobe. Install the release wheel or use `pip install '.[ui]'` from a source checkout.
+Install FFmpeg, ffprobe, and uv. The installer adds FrameDiff and sets up Tab completion for Bash, Zsh, or Fish.
 
 ```sh
-pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.6.1/framediff-0.6.1-py3-none-any.whl'
+curl -fsSL https://raw.githubusercontent.com/Flanor-Studio/FrameDiff/main/install.sh | sh
 ```
+
+For an existing Python environment, you can install the [release wheel](https://github.com/Flanor-Studio/FrameDiff/releases/latest), or use `pip install '.[ui]'` from a source checkout. After a direct pip install, run `framediff completion --install` to set up completion.
 
 Run these commands in your game project on Linux.
 
@@ -50,7 +52,7 @@ The Inspector listens on localhost. Set `artifact_dir` in `observer.json` to cho
 
 Run `framediff help` for the command list or `framediff help replay capture` for a nested command. FrameDiff uses terminal colors in Ghostty and other ANSI terminals. Set `NO_COLOR=1` for plain text or `FORCE_COLOR=1` to preserve color in diagnostics when redirected. `--verbose` adds debug output and tracebacks.
 
-For persistent completion, run `framediff completion bash --install` with
+The shell installer and `framediff update` install completion for Bash, Zsh, or Fish automatically. To install it manually, run `framediff completion bash --install` with
 `bash-completion` enabled, or use `framediff completion fish --install` with Fish.
 Open a new terminal after installation. For Zsh, run
 `framediff completion zsh --install` and add `fpath=(~/.zfunc $fpath)` to

@@ -21,6 +21,7 @@ from packaging.version import Version
 
 from . import __version__
 from .agent_skills import SKILL_PATH, sync_skills
+from .completion import install_completion, login_shell
 
 
 REPOSITORY = "Flanor-Studio/FrameDiff"
@@ -54,6 +55,7 @@ def update() -> dict:
     result = dict(previous_version=current, version=current, updated=False)
     if Version(version) <= Version(current):
         result["skills"] = sync_skills()
+        setup_completion()
         return result
 
     wheel = f"framediff-{version}-py3-none-any.whl"
@@ -134,4 +136,14 @@ def update() -> dict:
             skills = {"bundle": {"status": "error", "error": f"Release {tag} is missing the bundled FrameDiff skill"}}
         else:
             skills = sync_skills(content=content)
+    setup_completion()
     return dict(previous_version=current, version=version, updated=True, skills=skills)
+
+
+def setup_completion() -> None:
+    shell = login_shell()
+    if shell in ("bash", "zsh", "fish"):
+        try:
+            install_completion(shell)
+        except OSError as exc:
+            logger.warning("Could not install %s Tab completion: %s", shell, exc)

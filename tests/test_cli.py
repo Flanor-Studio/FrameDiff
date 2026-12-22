@@ -244,8 +244,9 @@ def test_command_help_and_completion(mock_project):
 
 
 def test_install_bash_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv("SHELL", "/bin/bash")
     monkeypatch.setenv("BASH_COMPLETION_USER_DIR", str(tmp_path / "bash completion"))
-    installed = run_gobs("completion", "bash", "--install", cwd=tmp_path)
+    installed = run_gobs("completion", "--install", cwd=tmp_path)
     assert installed.returncode == 0, installed.stderr
     target = tmp_path / "bash completion/completions/framediff"
     assert installed.stdout.strip() == str(target)

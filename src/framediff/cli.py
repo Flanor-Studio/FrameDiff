@@ -21,6 +21,7 @@ from framediff import __version__
 from framediff.adapters import AdapterClient
 from framediff.agent_skills import AGENTS, sync_skills
 from framediff.catalog import Catalog
+from framediff.completion import install_completion, login_shell
 from framediff.contracts import (
     AdapterRequest,
     CaptureManifest,
@@ -678,7 +679,7 @@ def create_parser() -> CLIParser:
     help_parser = subparsers.add_parser("help", help="Show help for a command or subcommand")
     help_parser.add_argument("topic", nargs="*", metavar="COMMAND", help="Command path to look up")
     completion = subparsers.add_parser("completion", help="Print or install shell setup for Tab completion")
-    completion.add_argument("shell", choices=("bash", "zsh", "fish", "powershell"), help="Shell to configure")
+    completion.add_argument("shell", nargs="?", choices=("bash", "zsh", "fish", "powershell"), help="Shell to configure")
     completion.add_argument("--install", dest="install_completion", action="store_true",
                             help="Install for Bash, Zsh, or Fish in the user completion directory")
 
@@ -855,26 +856,17 @@ def main(argv: Optional[List[str]] = None) -> None:
         command_parser(parser, getattr(args, "topic", [])).print_help()
         return
     if args.command == "completion":
-        code = shellcode([parser.prog], shell=args.shell)
+        shell = args.shell or login_shell()
+        if shell is None:
+            parser.error("Specify a shell with framediff completion <shell>")
         if not args.install_completion:
-            sys.stdout.write(code)
+            sys.stdout.write(shellcode([parser.prog], shell=shell))
             return
-        home = Path.home()
-        if args.shell == "bash":
-            data_home = Path(os.environ.get("XDG_DATA_HOME") or home / ".local/share")
-            user_dir = os.environ.get("BASH_COMPLETION_USER_DIR", "").split(os.pathsep, 1)[0]
-            target = Path(user_dir or data_home / "bash-completion") / "completions/framediff"
-        elif args.shell == "zsh":
-            target = home / ".zfunc/_framediff"
-        elif args.shell == "fish":
-            config_home = Path(os.environ.get("XDG_CONFIG_HOME") or home / ".config")
-            target = config_home / "fish/completions/framediff.fish"
-        else:
+        if shell == "powershell":
             parser.error("Load PowerShell completion from your $PROFILE: "
                          "framediff completion powershell | Out-String | Invoke-Expression")
         try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            target.write_text(code, encoding="utf-8")
+            target = install_completion(shell)
         except OSError as exc:
             parser.exit(1, f"Could not install Tab completion: {exc}\n")
         print(target)

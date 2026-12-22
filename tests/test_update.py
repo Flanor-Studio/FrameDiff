@@ -62,6 +62,8 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
         return {"codex": {"status": "updated"}}
 
     monkeypatch.setattr(update, "sync_skills", sync_skills)
+    monkeypatch.setenv("SHELL", "/bin/bash")
+    monkeypatch.setenv("BASH_COMPLETION_USER_DIR", str(tmp_path / "bash-completion"))
     if manager == "too_large":
         monkeypatch.setattr(update, "MAX_WHEEL_BYTES", len(contents) - 1)
     prefix = tmp_path / "framediff"
@@ -99,6 +101,8 @@ def test_update_from_release(current, manager, expected_exit, tmp_path, monkeypa
     assert exc.value.code == expected_exit
     response = json.loads(capsys.readouterr().out)
     assert response["ok"] == (expected_exit == 0)
+    completion = tmp_path / "bash-completion/completions/framediff"
+    assert completion.exists() == (expected_exit == 0)
     if expected_exit:
         assert synced == []
     if current in ("0.2.0", "0.10.0"):
