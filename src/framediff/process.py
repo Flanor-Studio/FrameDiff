@@ -3,6 +3,18 @@
 import os
 import signal
 import subprocess
+import sys
+
+
+def _signal_group(proc, sig):
+    try:
+        os.killpg(proc.pid, sig)
+    except ProcessLookupError:
+        pass
+    except PermissionError:
+        # Darwin can leave a group of zombies after its leader has exited.
+        if sys.platform != "darwin" or proc.poll() is None:
+            raise
 
 
 def run_managed(command, *, input=None, timeout=None, cwd=None, stderr=subprocess.PIPE):
@@ -13,10 +25,7 @@ def run_managed(command, *, input=None, timeout=None, cwd=None, stderr=subproces
             stdout, errors = proc.communicate(input, timeout=timeout)
         except BaseException:
             if os.name == "posix":
-                try:
-                    os.killpg(proc.pid, signal.SIGTERM)
-                except ProcessLookupError:
-                    pass
+                _signal_group(proc, signal.SIGTERM)
             else:
                 proc.terminate()
             try:
@@ -25,10 +34,7 @@ def run_managed(command, *, input=None, timeout=None, cwd=None, stderr=subproces
                 pass
             finally:
                 if os.name == "posix":
-                    try:
-                        os.killpg(proc.pid, signal.SIGKILL)
-                    except ProcessLookupError:
-                        pass
+                    _signal_group(proc, signal.SIGKILL)
                 elif proc.poll() is None:
                     proc.kill()
                 proc.wait()

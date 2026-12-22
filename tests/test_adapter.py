@@ -1,6 +1,11 @@
 """Tests for adapter execution and subprocess protocol."""
 
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from framediff import process
 from framediff.adapters import AdapterClient
 from framediff.contracts import ProjectConfig
 
@@ -55,13 +60,25 @@ def test_adapter_inspect(mock_project: Path):
     assert res_unsupp.supported is False
 
 
-def test_adapter_timeout_terminates_child_process(tmp_path):
+@pytest.mark.parametrize("darwin_denies_final_signal", [False, True])
+def test_adapter_timeout_terminates_child_process(tmp_path, monkeypatch, darwin_denies_final_signal):
     import os
+    import signal
     import sys
     import time
 
     if os.name != "posix":
-        return
+        pytest.skip("requires POSIX process groups")
+    if darwin_denies_final_signal:
+        killpg = os.killpg
+
+        def signal_group(pid, sig):
+            if sig == signal.SIGKILL:
+                raise PermissionError
+            killpg(pid, sig)
+
+        monkeypatch.setattr(process, "sys", SimpleNamespace(platform="darwin"))
+        monkeypatch.setattr(process.os, "killpg", signal_group)
     child = "import time; from pathlib import Path; Path('started').touch(); time.sleep(1); Path('orphan').touch()"
     script = f"import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', {child!r}]); time.sleep(10)"
     cfg = ProjectConfig(adapter_command=[sys.executable, "-c", script])

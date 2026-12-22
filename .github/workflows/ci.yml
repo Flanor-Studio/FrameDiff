@@ -6,10 +6,18 @@ on:
   pull_request:
     branches: ["main", "dev"]
 
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   test-linux:
     name: Linux ${{ matrix.runner }} Python ${{ matrix.python-version }}
     runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -40,6 +48,7 @@ jobs:
   smoke-cross-platform:
     name: File Ingest Smoke (${{ matrix.os }})
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
     strategy:
       fail-fast: false
       matrix:
@@ -73,6 +82,7 @@ jobs:
   installed-wheel-browser:
     name: Installed Wheel Browser Test (Chromium Linux)
     runs-on: ubuntu-24.04
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
 

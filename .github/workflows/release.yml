@@ -13,10 +13,14 @@ on:
 env:
   RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
 
+permissions:
+  contents: read
+
 jobs:
   build:
     name: Build Release Distributions
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v4
         with:
@@ -66,17 +70,29 @@ jobs:
               assert all("node_modules" not in Path(name).parts for name in archive.getnames())
           PYTHON
 
+      - name: Smoke test the release wheel
+        run: |
+          python -m venv "$RUNNER_TEMP/release-venv"
+          bin="$RUNNER_TEMP/release-venv/bin"
+          "$bin/python" -m pip install release-dist/*.whl
+          test "$("$bin/framediff" --version)" = "framediff ${RELEASE_TAG#v}"
+          export BASH_COMPLETION_USER_DIR="$RUNNER_TEMP/bash-completion"
+          "$bin/framediff" completion bash --install
+          test -s "$BASH_COMPLETION_USER_DIR/completions/framediff"
+
       - name: Upload build artifacts
         uses: actions/upload-artifact@v4
         with:
           name: release-dist
           path: release-dist/
+          if-no-files-found: error
 
   github-release:
     name: Publish GitHub release
     if: github.event_name == 'push'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: write
     steps:
@@ -106,6 +122,7 @@ jobs:
     if: github.event_name == 'workflow_dispatch'
     needs: build
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     # Gated by GitHub environment protection rules (configured by repo owner)
     environment:
       name: release-approval
