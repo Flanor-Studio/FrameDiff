@@ -7,7 +7,7 @@ FrameDiff is a local toolkit for capturing, browsing, and comparing game recordi
 Install FFmpeg and ffprobe. Install the release wheel or use `pip install '.[ui]'` from a source checkout.
 
 ```sh
-pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.6.0/framediff-0.6.0-py3-none-any.whl'
+pip install 'framediff[ui] @ https://github.com/Flanor-Studio/FrameDiff/releases/download/v0.6.1/framediff-0.6.1-py3-none-any.whl'
 ```
 
 Run these commands in your game project on Linux.
@@ -50,15 +50,23 @@ The Inspector listens on localhost. Set `artifact_dir` in `observer.json` to cho
 
 Run `framediff help` for the command list or `framediff help replay capture` for a nested command. FrameDiff uses terminal colors in Ghostty and other ANSI terminals. Set `NO_COLOR=1` for plain text or `FORCE_COLOR=1` to preserve color in diagnostics when redirected. `--verbose` adds debug output and tracebacks.
 
-Add the line for your shell to its startup configuration, or run it to enable Tab completion in the current session.
+For persistent completion, run `framediff completion bash --install` with
+`bash-completion` enabled, or use `framediff completion fish --install` with Fish.
+Open a new terminal after installation. For Zsh, run
+`framediff completion zsh --install` and add `fpath=(~/.zfunc $fpath)` to
+`~/.zshrc` before `compinit`.
+
+Run the line for your shell to enable completion in the current session.
+You can also add it to your shell startup file (PowerShell uses `$PROFILE`).
 
 | Shell | Setup |
 | --- | --- |
-| Bash or Zsh | `eval "$(framediff completion bash)"` |
+| Bash | `eval "$(framediff completion bash)"` |
+| Zsh | `eval "$(framediff completion zsh)"` |
 | Fish | `framediff completion fish \| source` |
 | PowerShell | `framediff completion powershell \| Out-String \| Invoke-Expression` |
 
-For Zsh, load completion after `compinit`. `framediff completion zsh` generates the same Bash/Zsh integration.
+For the Zsh `eval` command, load completion after `compinit`.
 
 Run `framediff --install` to install the bundled skill for agents FrameDiff detects through their command or user configuration. Select one with `framediff --install claude`, `framediff --install codex`, `framediff --install opencode`, or `framediff --install antigravity`. Use `framediff --install all` to install for all four.
 

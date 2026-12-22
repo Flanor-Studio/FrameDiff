@@ -1,8 +1,10 @@
 """End-to-end CLI integration tests for all commands."""
 
 import json
+import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -239,6 +241,32 @@ def test_command_help_and_completion(mock_project):
     for shell in ("bash", "zsh", "fish", "powershell"):
         completion = run_gobs("completion", shell, cwd=mock_project)
         assert completion.returncode == 0 and "framediff" in completion.stdout
+
+
+def test_install_bash_completion(tmp_path, monkeypatch):
+    monkeypatch.setenv("BASH_COMPLETION_USER_DIR", str(tmp_path / "bash completion"))
+    installed = run_gobs("completion", "bash", "--install", cwd=tmp_path)
+    assert installed.returncode == 0, installed.stderr
+    target = tmp_path / "bash completion/completions/framediff"
+    assert installed.stdout.strip() == str(target)
+    assert target.read_text(encoding="utf-8") == run_gobs("completion", "bash", cwd=tmp_path).stdout
+
+    bash = shutil.which("bash")
+    if bash and sys.platform != "win32":
+        launcher = tmp_path / "framediff"
+        launcher.write_text(f'#!{bash}\nexec "$FRAMEDIFF_TEST_PYTHON" -m framediff.cli "$@"\n')
+        launcher.chmod(0o755)
+        result = subprocess.run(
+            [bash, "-c", 'source "$1"; COMP_LINE="framediff upd"; COMP_POINT=${#COMP_LINE}; '
+             '_python_argcomplete framediff; printf "%s\\n" "${COMPREPLY[@]}"', "bash", str(target)],
+            cwd=tmp_path,
+            env={**os.environ, "PATH": str(tmp_path) + os.pathsep + os.environ["PATH"],
+                 "FRAMEDIFF_TEST_PYTHON": sys.executable},
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        assert result.stdout.strip() == "update"
 
 
 def test_install_and_resync_agent_skills(tmp_path, monkeypatch):
