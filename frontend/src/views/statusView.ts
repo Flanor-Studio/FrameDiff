@@ -9,6 +9,7 @@ import {
   type StatusItem,
   type VisualStatusResponse,
 } from "../api";
+import { mediaViewport } from "./mediaViewport";
 import { onLiveSync } from "../sync";
 import { identifier } from "../ui";
 import { anchor, button, element, read, select, url, type Project } from "./historyUi";
@@ -45,10 +46,10 @@ function shortRev(rev?: string | null): string {
 function formatMetrics(item: StatusItem): string {
   const m = item.metrics || {};
   const parts: string[] = [];
-  if (m.changed_ratio !== undefined) {
+  if (m.changed_ratio != null) {
     parts.push(`${(m.changed_ratio * 100).toFixed(1)}% changed`);
   }
-  if (m.global_luminance_ssim !== undefined) {
+  if (m.global_luminance_ssim != null) {
     parts.push(`SSIM ${m.global_luminance_ssim.toFixed(3)}`);
   }
   if (m.duration_ms !== undefined) {
@@ -150,13 +151,7 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
   const captureCfg = session?.project?.capture ?? null;
 
   const navigate = (changes: Record<string, string | null>) => {
-    const next = new URLSearchParams(params);
-    next.set("mode", "diff");
-    for (const [k, v] of Object.entries(changes)) {
-      if (v === null || v === "") next.delete(k);
-      else next.set(k, v);
-    }
-    location.hash = "#/map?" + next.toString();
+    location.hash = url(params, { mode: "diff", ...changes });
   };
 
   let refreshInFlight = false;
@@ -445,7 +440,12 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
         renderedCards += 1;
         const li = element("li", "", `status-card status-card-${item.status}`);
 
-        const thumbsLink = anchor("", item.compare_url);
+        const inspectUrl = url(params, {
+          mode: "diff", inspect: item.subject, project: status.project_id || status.project,
+          head: status.revision, branch: status.branch, bucket: selectedBucket, kind: selectedKind,
+        });
+        const thumbsLink = anchor("", inspectUrl);
+        thumbsLink.setAttribute("aria-label", `Inspect ${item.label}`);
         thumbsLink.className = "status-card-media";
         if (item.base && item.head) {
           thumbsLink.append(renderThumb(item.base, item.label, "Before"), renderThumb(item.head, item.label, "After"));
@@ -459,7 +459,7 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
 
         const body = element("div", "", "status-card-body");
         const titleRow = element("div", "", "status-card-title");
-        const titleLink = anchor(item.label, item.compare_url);
+        const titleLink = anchor(item.label, inspectUrl);
         titleLink.className = "status-card-name";
         titleRow.append(titleLink, element("span", item.kind, "kind-tag"));
         body.append(titleRow);
@@ -473,22 +473,16 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
         }
 
         const cardActions = element("div", "", "status-card-actions");
-        const inspectLink = anchor("Inspect diff", item.compare_url);
+        const inspectLink = anchor("Inspect diff", inspectUrl);
         inspectLink.className = "btn btn-sm";
         cardActions.append(inspectLink);
 
-        if (["added", "modified", "within_tolerance"].includes(item.status) && item.head) {
+        if (canApprove(item)) {
           const approveBtn = button("Approve", async () => {
             approveBtn.disabled = true;
             approveBtn.textContent = "Approving…";
             try {
-              await approveStatus({
-                subjects: [item.subject],
-                variant: item.variant_key || currentVariant || undefined,
-                head: status.revision,
-                branch: status.branch,
-                project: activeProj?.id ?? status.project,
-              });
+              await approveItem(status, item);
               await loadAndRender();
             } catch (err) {
               bannerMsg = { text: err instanceof Error ? err.message : String(err), kind: "danger" };
@@ -517,4 +511,162 @@ export async function renderStatusView(root: HTMLElement, params: URLSearchParam
   signal.addEventListener("abort", unsubscribe, { once: true });
 
   await loadAndRender();
+}
+
+function canApprove(item: StatusItem) {
+  return item.head && !item.approved && ["added", "modified", "within_tolerance"].includes(item.status);
+}
+
+function approveItem(status: VisualStatusResponse, item: StatusItem) {
+  return approveStatus({
+    subjects: [item.subject],
+    variant: item.head?.variant_key || item.variant_key || undefined,
+    head: status.revision,
+    branch: status.branch,
+    project: status.project_id || status.project,
+  });
+}
+
+function comparisonPane(obs: StatusItem["head"], label: string, subject: string) {
+  const pane = element("figure");
+  const caption = element("figcaption");
+  caption.append(element("strong", label));
+  pane.append(caption);
+  if (!obs) {
+    pane.append(element("p", label === "Before" ? "No baseline" : "No current capture", "diff-placeholder"));
+    return pane;
+  }
+  const revision = element("code", shortRev(obs.revision));
+  revision.title = obs.revision;
+  caption.append(revision);
+  const media = obs.is_clip ? element("video") : element("img");
+  const description = `${subject} · ${label}`;
+  if (media instanceof HTMLVideoElement) {
+    const start = (obs.start_ms ?? 0) / 1000;
+    const end = obs.end_ms! / 1000;
+    media.controls = true;
+    media.setAttribute("aria-label", description);
+    media.src = obs.media_url + `#t=${start},${end}`;
+    media.ontimeupdate = () => { if (media.currentTime >= end) media.pause(); };
+    media.onplay = () => { if (media.currentTime < start || media.currentTime >= end) media.currentTime = start; };
+  } else {
+    media.alt = description;
+    media.src = obs.media_url + `&frame=${obs.frame_ordinal ?? 0}`;
+  }
+  media.onerror = () => media.replaceWith(element("p", "Capture unavailable", "diff-placeholder"));
+  pane.append(media);
+  return pane;
+}
+
+export async function renderDiffInspector(parent: HTMLElement, params: URLSearchParams, signal: AbortSignal) {
+  const root = element("section", "", "diff-inspector");
+  const sidebar = element("nav", "", "diff-sidebar");
+  sidebar.setAttribute("aria-label", "Visual changes");
+  const back = anchor("← Visual diff", url(params, { inspect: null, head: null, branch: null }));
+  sidebar.append(back);
+  const stage = element("div", "", "diff-stage");
+  stage.append(element("p", "Loading comparison…"));
+  root.append(sidebar, stage);
+  parent.replaceChildren(root);
+
+  let status: VisualStatusResponse;
+  try {
+    status = await getVisualStatus({
+      project: params.get("project"), head: params.get("head") || params.get("rev"),
+      against: params.get("baseline"), variant: params.get("variant"), branch: params.get("branch"),
+    });
+  } catch (error) {
+    stage.replaceChildren(element("p", String(error), "notice-box danger"));
+    return;
+  }
+  if (signal.aborted) return;
+
+  // Keep the original pairs available while approvals move the branch baseline.
+  const items = BUCKET_META.flatMap(meta => status.groups[meta.key] || [])
+    .filter(item => item.status !== "unchanged" || item.subject === params.get("inspect"));
+  const initial = items.findIndex(item => item.subject === params.get("inspect"));
+  if (initial < 0) {
+    stage.replaceChildren(element("p", "This comparison is no longer available.", "notice-box"));
+    return;
+  }
+
+  const summary = element("strong");
+  const list = element("div", "", "review-list");
+  sidebar.append(summary, list);
+  const rows = items.map((item, index) => {
+    const row = button("", () => show(index));
+    row.className = "review-item";
+    row.append(element("strong", item.label), element("small"));
+    list.append(row);
+    return row;
+  });
+
+  function show(index: number, message = "") {
+    const item = items[index];
+    history.replaceState(null, "", url(params, { inspect: item.subject }));
+    const pending = items.filter(canApprove);
+    summary.textContent = `Changes (${items.length}) · ${pending.length} pending`;
+    rows.forEach((row, i) => {
+      const entry = items[i];
+      if (i === index) row.setAttribute("aria-current", "true");
+      else row.removeAttribute("aria-current");
+      const state = entry.approved ? "✓ Approved" : BUCKET_META.find(meta => meta.key === entry.status)!.label;
+      row.lastElementChild!.textContent = `${state} · ${entry.key}`;
+    });
+    rows[index].scrollIntoView({ block: "nearest", inline: "nearest" });
+
+    const heading = element("h1", item.label);
+    heading.tabIndex = -1;
+    const info = element("div");
+    info.append(heading, element("p", [item.key, formatMetrics(item)].filter(Boolean).join(" · ")));
+    const controls = element("div", "", "diff-controls");
+    const previous = button("← Previous", () => show(index - 1));
+    previous.disabled = index === 0;
+    const next = button("Next →", () => show(index + 1));
+    next.disabled = index === items.length - 1;
+    controls.append(previous, element("span", `${index + 1} / ${items.length}`), next);
+    const notice = element("div", message);
+    notice.setAttribute("role", "status");
+    if (canApprove(item)) {
+      const approve = button(pending.length > 1 ? "Approve & next" : "Approve", async () => {
+        root.inert = true;
+        approve.textContent = "Approving…";
+        try {
+          await approveItem(status, item);
+          if (signal.aborted) return;
+          item.approved = true;
+          const following = items.findIndex((entry, i) => i > index && canApprove(entry));
+          const remaining = following < 0 ? items.findIndex(canApprove) : following;
+          root.inert = false;
+          show(remaining < 0 ? index : remaining, remaining < 0
+            ? "All eligible changes approved." : `Approved ${item.label}.`);
+        } catch (error) {
+          root.inert = false;
+          approve.textContent = "Retry approval";
+          notice.className = "notice-box danger";
+          notice.textContent = error instanceof Error ? error.message : String(error);
+          approve.focus();
+        }
+      });
+      approve.classList.add("btn-primary");
+      controls.append(approve);
+    } else if (item.approved) {
+      controls.append(element("strong", "✓ Approved"));
+    }
+    const header = element("header");
+    header.append(info, controls);
+    const pair = element("div", "", "review-media");
+    pair.append(comparisonPane(item.base, "Before", item.label), comparisonPane(item.head, "After", item.label));
+    const context = element("div", "", "diff-context");
+    const variant = Object.entries((item.head ?? item.base)?.variant ?? {}).map(([key, value]) => {
+      if (key === "viewport" && Array.isArray(value)) return value.join(" × ");
+      return `${key} ${typeof value === "object" ? JSON.stringify(value) : value}`;
+    });
+    context.append(element("span", [status.project, status.branch, ...variant].filter(Boolean).join(" · ")),
+      anchor("Visual history", item.compare_url));
+    stage.replaceChildren(header, notice, pair, context);
+    mediaViewport(pair, [...pair.querySelectorAll("img")]);
+    heading.focus({preventScroll: true});
+  }
+  show(initial);
 }

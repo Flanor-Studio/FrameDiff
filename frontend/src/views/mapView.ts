@@ -3,9 +3,12 @@ import { ApiError, getReplay } from "../api";
 import { renderHistoryView } from "./historyView";
 import { anchor, button, element, url } from "./historyUi";
 import { recordedRoutes } from "./recordedRoutes";
-import { renderStatusView } from "./statusView";
+import { renderDiffInspector, renderStatusView } from "./statusView";
 
 export async function renderMapView(parent: HTMLElement, params: URLSearchParams, signal: AbortSignal) {
+  if (params.get("mode") === "diff" && params.has("inspect")) {
+    return renderDiffInspector(parent, params, signal);
+  }
   const root = element("section", "", "container history-view");
   const nav = element("nav", "", "map-modes");
   nav.setAttribute("aria-label", "Visual map views");

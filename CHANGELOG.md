@@ -7,8 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-24
+
 ### Fixed
 
+- Open “Inspect diff” in a dedicated side-by-side comparison with a list of changes and one-at-a-time approval.
 - Preserve adapter timeout errors on macOS when the exited process group can no longer be signaled.
 
 ## [0.6.2] - 2026-12-22

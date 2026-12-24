@@ -29,6 +29,7 @@ export interface StatusObservation {
   variant: Record<string, unknown>;
   variant_key: string;
   is_clip: boolean;
+  frame_ordinal?: number;
   start_ms?: number | null;
   end_ms?: number | null;
   width?: number | null;

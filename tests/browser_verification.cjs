@@ -654,18 +654,47 @@ async function verifyVisualHistory(page, projectDir, framediff, screenshotsDir) 
   console.log('[Browser Verification] Motion alignment exposed a 200 ms input-to-effect shift.');
 }
 
-async function verifyOverview(page, projectDir, framediff) {
+async function verifyOverview(page, projectDir, framediff, screenshotsDir) {
   const cli = projectCli(projectDir, framediff);
+  const home = path.join(projectDir, 'status-visuals', 'status-home.png');
+  const shop = path.join(projectDir, 'status-visuals', 'status-shop.png');
+  fs.copyFileSync(home, shop);
   cli('snapshot', '--rev', 'status-browser', '--branch', 'inspector');
   await page.eval("location.hash = '#/map?mode=diff&rev=status-browser'");
   await page.click('[data-bucket="added"]');
   await page.until("document.querySelector('[data-bucket=added]')?.getAttribute('aria-pressed') === 'true'");
   await page.until("document.querySelector('.status-card-added .status-card-key')?.textContent === 'status-home'");
-  await page.click('.status-card-added .status-card-actions button');
+  await page.click('.status-card-added .status-card-actions a');
+  await page.until("document.querySelector('.diff-placeholder')?.textContent === 'No baseline'");
+  await page.click('.diff-controls .btn-primary');
+  await page.until("document.querySelector('.diff-stage header p')?.textContent.includes('status-shop')");
   await page.until(`(async () => {
     const status = await fetch('/api/v1/status?head=status-browser').then(r => r.json());
-    return status.items?.some(item => item.key === 'status-home' && item.approved);
+    return status.items?.some(item => item.key === 'status-home' && item.approved)
+      && status.items.some(item => item.key === 'status-shop' && !item.approved);
   })()`);
+  await page.click('.diff-controls .btn-primary');
+  await page.until("document.querySelector('.diff-stage [role=status]')?.textContent.includes('All eligible')");
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-y', '-i', shop, '-vf', 'hue=s=0', home]);
+  cli('snapshot', '--rev', 'status-modified', '--branch', 'inspector');
+  await page.eval("location.hash = '#/map?mode=diff&rev=status-modified'");
+  await page.click('.status-card-modified .status-card-actions a');
+  await page.until(`document.querySelectorAll('.diff-stage img').length === 2 &&
+    [...document.querySelectorAll('.diff-stage img')].every(img => img.naturalWidth > 0)`);
+  await page.until(`(() => {
+    const [before, after] = document.querySelectorAll('.diff-stage img');
+    return before.src !== after.src && before.getBoundingClientRect().right <= after.getBoundingClientRect().left;
+  })()`);
+  await page.screenshot(path.join(screenshotsDir, '08_desktop_diff.png'));
+  await page.click('.diff-stage .media-viewport-tools button:last-child');
+  await page.until("!!document.querySelector('.diff-stage .media-native')");
+  await page.setViewport(390, 844, true);
+  await page.until("document.documentElement.scrollWidth <= innerWidth");
+  await page.click('.diff-stage .media-viewport-tools button:first-child');
+  await page.screenshot(path.join(screenshotsDir, '09_mobile_diff.png'));
+  await page.setViewport(1440, 900);
+  await page.click('.diff-sidebar a');
+  await page.until("!!document.querySelector('.status-actions')");
   await page.eval(`[...document.querySelectorAll('.status-actions button')]
     .find(button => button.textContent === 'Re-capture').click()`);
   await page.until(`(async () => {
@@ -868,7 +897,7 @@ async function main() {
     if (createdTempProject) {
       await verifyRecordedRoutes(page, projectDir, gobsCmd);
       await verifyVisualHistory(page, projectDir, gobsCmd, screenshotsDir);
-      await verifyOverview(page, projectDir, gobsCmd);
+      await verifyOverview(page, projectDir, gobsCmd, screenshotsDir);
     }
     console.log('[Browser Verification] All browser journey checks completed successfully!');
   } finally {

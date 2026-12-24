@@ -1102,3 +1102,90 @@ h1 { font-size: 22px; letter-spacing: -.025em; }
   color: var(--text-muted);
   font-size: 13px;
 }
+
+#app:has(.diff-inspector) { display: block; }
+#app:has(.diff-inspector) .app-header { display: none; }
+.diff-inspector {
+  display: grid;
+  grid-template-columns: clamp(220px, 19vw, 320px) minmax(0, 1fr);
+  min-height: 100dvh;
+  overflow-wrap: anywhere;
+}
+.diff-inspector a { color: var(--primary); text-decoration: none; }
+.diff-inspector a:hover { text-decoration: underline; }
+.diff-sidebar {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  position: sticky;
+  top: 0;
+  height: 100dvh;
+  padding: 20px 12px;
+  background: var(--bg-surface);
+  border-right: 1px solid var(--border-color);
+}
+.diff-sidebar > :is(a, strong) { padding-inline: 8px; }
+.diff-sidebar .review-list { display: block; max-height: none; margin: 0; }
+.diff-sidebar button {
+  width: 100%;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+  text-align: start;
+  border: 0;
+  border-radius: var(--radius-sm);
+  padding: 10px;
+  cursor: pointer;
+}
+.diff-sidebar button:is(:hover, [aria-current]) { background: var(--bg-surface-alt); }
+.diff-sidebar [aria-current] strong { color: var(--primary); }
+.diff-stage { padding: clamp(14px, 2vw, 32px); }
+.diff-stage header, .diff-controls, .diff-context, .diff-stage figcaption {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+.diff-controls button { min-height: 36px; padding: 6px 12px; font-size: 13px; }
+.diff-controls .btn-primary { font-weight: 650; }
+.diff-stage .media-viewport-tools button { min-width: 44px; min-height: 32px; }
+.diff-stage h1 { margin: 0; font-size: 22px; outline: none; }
+.diff-stage header p, .diff-context, .diff-stage code, .diff-placeholder {
+  color: var(--text-muted);
+  font-size: 13px;
+}
+.diff-stage .review-media { gap: 12px; margin-block: 12px; }
+.diff-stage figure {
+  border-radius: var(--radius-md);
+  overflow: hidden;
+  border: 1px solid var(--border-color);
+  background: var(--bg-surface);
+}
+.diff-stage figcaption { padding: 10px 14px; color: var(--text-main); font-size: 14px; }
+.diff-stage figure:last-child strong { color: var(--primary); }
+.diff-stage .review-media:not(.media-native) :is(img, video), .diff-placeholder {
+  display: grid;
+  place-items: center;
+  width: 100%;
+  height: clamp(210px, 100dvh - 300px, 76dvh);
+  max-height: none;
+  background: var(--media-stage);
+}
+.diff-stage [role=status]:not(:empty) { margin-top: 8px; }
+.diff-stage .diff-placeholder { color: #b8b2be; }
+@media (max-width: 950px) {
+  .diff-inspector { display: block; }
+  .diff-sidebar { position: static; height: auto; gap: 8px; padding: 10px; }
+  .diff-sidebar .review-list { display: flex; }
+  .diff-sidebar button { flex: 0 0 180px; }
+  .diff-stage .review-media { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .diff-stage .review-media:not(.media-native) :is(img, video), .diff-placeholder { height: 42dvh; }
+}
+@media (max-width: 620px) {
+  .diff-controls { width: 100%; gap: 6px; justify-content: flex-start; }
+  .diff-controls .btn-primary { margin-left: auto; }
+  .diff-stage .review-media { grid-template-columns: minmax(0, 1fr); }
+  .diff-stage .review-media:not(.media-native) :is(img, video) { height: auto; max-height: 52dvh; }
+  .diff-placeholder { height: 80px; }
+}

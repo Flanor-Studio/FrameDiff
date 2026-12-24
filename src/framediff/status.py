@@ -69,6 +69,7 @@ def _compact_obs(project_id: str, view_rev: Optional[str], subject_id: str, obs:
         "variant": obs.get("variant") or {},
         "variant_key": obs.get("variant_key") or "{}",
         "is_clip": end_ms is not None,
+        "frame_ordinal": frame["identity"]["ordinal"] if frame else 0,
         "start_ms": at_ms,
         "end_ms": end_ms,
         "width": media.get("width"),
