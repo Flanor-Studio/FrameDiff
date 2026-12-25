@@ -253,6 +253,7 @@ def publish_snapshot_items(
     branch: Optional[str] = None,
     retire_missing: bool = False,
     method: str = "snapshot",
+    include_status: bool = True,
 ) -> Dict[str, Any]:
     """Publish a batch of prepared visual items into a single atomic VisualHistory revision."""
     if not items and not retire_missing:
@@ -403,7 +404,7 @@ def publish_snapshot_items(
     media_paths = [Path(mark.file).parent for mark in marks if mark.file]
     base = Path(os.path.commonpath(media_paths)) if media_paths else root
     receipt = history.apply(submission, base, git_ancestors=ancestors_fn)
-    status_data = compute_status(history, head=rev_info["revision"], branch=rev_info["branch"])
+    status_data = compute_status(history, head=rev_info["revision"], branch=rev_info["branch"]) if include_status else None
     return {
         "revision": rev_info["revision"],
         "branch": rev_info["branch"],

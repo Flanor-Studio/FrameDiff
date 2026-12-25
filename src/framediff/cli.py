@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 import argparse
 import json
 import logging
@@ -40,6 +41,7 @@ from framediff.service import (
     extract_audio_service,
     extract_clip_service,
     extract_frame_service,
+    extract_frames_service,
     generate_operation_id,
     inspect_service,
     overview_service,
@@ -230,17 +232,28 @@ def handle_overview(args: argparse.Namespace) -> None:
 
 
 def handle_frame(args: argparse.Namespace) -> None:
-    """Extract a frame at the exact presentation timestamp."""
+    """Extract one or more frames at their exact presentation timestamps."""
     root, config, store, catalog = get_environment(args.project_dir)
+    times = args.at_ms if isinstance(args.at_ms, list) else [args.at_ms]
     try:
-        art, _ = extract_frame_service(
-            store=store,
-            catalog=catalog,
-            capture_id=args.capture,
-            at_ms=args.at_ms,
-            caller="cli",
-        )
-        resp = CommandResponse(ok=True, capture_id=args.capture, artifacts=[art])
+        if len(times) == 1:
+            art, _ = extract_frame_service(
+                store=store,
+                catalog=catalog,
+                capture_id=args.capture,
+                at_ms=times[0],
+                caller="cli",
+            )
+            arts = [art]
+        else:
+            arts, _ = extract_frames_service(
+                store=store,
+                catalog=catalog,
+                capture_id=args.capture,
+                at_ms_list=times,
+                caller="cli",
+            )
+        resp = CommandResponse(ok=True, capture_id=args.capture, artifacts=arts)
         print_response(resp, exit_code=0)
     except Exception as e:
         resp = CommandResponse(
@@ -510,7 +523,7 @@ def handle_assets(args: argparse.Namespace) -> None:
 
 
 def handle_refresh(args: argparse.Namespace) -> None:
-    from framediff.replay import capture_replay, load_plan
+    from framediff.replay import capture_replay, load_plan, record_journey
     from framediff.snapshot import infer_subject_meta, publish_snapshot_items
 
     started = monotonic()
@@ -526,19 +539,28 @@ def handle_refresh(args: argparse.Namespace) -> None:
     scenarios = list(dict.fromkeys(name for name in scenarios if name != "replay"))
     plan_path = root / "replay.json"
     has_replay = plan_path.is_file()
-    if has_replay:
-        load_plan(plan_path)
+    only = list(dict.fromkeys(getattr(args, "only", None) or []))
+    if only:
+        valid_targets = set(scenarios) | ({"replay"} if has_replay else set())
+        unknown = [name for name in only if name not in valid_targets]
+        if unknown:
+            raise ValueError(f"Unknown refresh target(s): {', '.join(unknown)}. Available: {', '.join(sorted(valid_targets))}")
+        scenarios = [name for name in scenarios if name in only]
+        has_replay = has_replay and ("replay" in only)
+    plan = load_plan(plan_path) if has_replay else None
     if not scenarios and not has_replay:
         raise ValueError("Refresh requires a scenario list from the adapter or a replay.json plan")
 
     operations = capabilities.get("operations", [])
     total = len(scenarios) + has_replay + sum(op in operations for op in ("prepare", "assets", "finish_refresh"))
     current = 0
+    stage_lock = threading.Lock()
 
     def stage(message: str, *values) -> None:
         nonlocal current
-        current += 1
-        logger.info(f"[{current}/{total}] {message}", *values)
+        with stage_lock:
+            current += 1
+            logger.info(f"[{current}/{total}] {message}", *values)
 
     if "prepare" in operations:
         stage("Prepare the project for capture")
@@ -546,38 +568,102 @@ def handle_refresh(args: argparse.Namespace) -> None:
         if not prepared.ok or not prepared.supported:
             raise ValueError(prepared.error or "Adapter preparation failed")
 
-    captures = {}
-    errors = {}
-    for scenario in scenarios:
+    cap_jobs = getattr(args, "jobs", None)
+    if cap_jobs is None:
+        adapter_parallel = capabilities.get("max_parallel")
+        if isinstance(adapter_parallel, int) and adapter_parallel >= 1:
+            cap_jobs = adapter_parallel
+        else:
+            cap_jobs = min(max(4, os.cpu_count() or 4), 24)
+    cap_jobs = max(1, cap_jobs)
+
+    # Order scenarios for execution so slow scenarios (if advertised by adapter) start first,
+    # while keeping reported dict keys in declared order.
+    priority = [s for s in capabilities.get("scenario_priority", []) if s in scenarios]
+    exec_scenarios = list(dict.fromkeys([*priority, *scenarios]))
+    total_captures = len(exec_scenarios) + (len(plan.journeys) if plan else 0)
+
+    def _run_scenario(scenario: str) -> tuple[str, str | None, str | None]:
         stage("Capture %s", scenario)
         capture_id = store.generate_capture_id(scenario)
         manifest = CaptureManifest(capture_id=capture_id, scenario=scenario, project_id=config.project_id)
         try:
             publish_capture(store, catalog, adapter, manifest, timeout=900)
         except (RuntimeError, ValueError, OSError) as exc:
-            errors[scenario] = str(exc)
             logger.warning("Capture %s failed: %s", scenario, exc)
-        else:
-            captures[scenario] = capture_id
+            return scenario, None, str(exc)
+        return scenario, capture_id, None
 
-    data: Dict[str, Any] = {"captures": captures, "failed_scenarios": errors}
-    if "assets" in operations:
-        stage("Sync assets")
-        data["indexed_assets"] = _sync_assets(root, config, catalog, adapter)
-    if has_replay:
-        stage("Capture playable replay and index posters")
-        replay = capture_replay(root, config, store, catalog)
+    raw_captures: Dict[str, str] = {}
+    raw_errors: Dict[str, str] = {}
+    replay_result = None
+    snapshot_result = None
+    replay_items_count = 0
+    indexed_assets = None
+
+    def _index_replay_posters(replay_data: Dict[str, Any]) -> tuple[Dict[str, Any], int]:
         items = []
-        for key, view in replay["views"].items():
+        for key, view in replay_data["views"].items():
             relative = Path(view["screen"]) / f"{key}.png"
             items.append({
                 **infer_subject_meta(relative),
                 "file_path": Path(view["poster_path"]),
                 "provenance": {"provider": "replay", "source": relative.as_posix()},
             })
-        snapshot = publish_snapshot_items(root, config, store, catalog, items)
-        data.update(build=replay["build"], journeys=len(replay["journeys"]),
-                    replay_views=len(items), revision=snapshot["revision"])
+        return publish_snapshot_items(root, config, store, catalog, items, include_status=False), len(items)
+
+    if total_captures > 1 and cap_jobs > 1:
+        with ThreadPoolExecutor(max_workers=min(cap_jobs, total_captures + int("assets" in operations))) as pool:
+            scenario_futs = [pool.submit(_run_scenario, scenario) for scenario in exec_scenarios]
+            journey_futs = None
+            if plan is not None:
+                stage("Capture playable replay and index posters")
+                journey_futs = {
+                    name: pool.submit(record_journey, root, config, store, catalog, steps, name)
+                    for name, steps in plan.journeys.items()
+                }
+            assets_fut = None
+            if "assets" in operations:
+                stage("Sync assets")
+                assets_fut = pool.submit(_sync_assets, root, config, catalog, adapter)
+
+            if journey_futs is not None:
+                replay_result = capture_replay(
+                    root, config, store, catalog, recorded=journey_futs, max_workers=cap_jobs,
+                )
+                # Index posters immediately while slower scenario captures (e.g. long motion tests) wrap up.
+                snapshot_result, replay_items_count = _index_replay_posters(replay_result)
+            for fut in scenario_futs:
+                scenario, cap_id, err = fut.result()
+                if err is not None:
+                    raw_errors[scenario] = err
+                elif cap_id is not None:
+                    raw_captures[scenario] = cap_id
+            if assets_fut is not None:
+                indexed_assets = assets_fut.result()
+    else:
+        for scenario in exec_scenarios:
+            _, cap_id, err = _run_scenario(scenario)
+            if err is not None:
+                raw_errors[scenario] = err
+            elif cap_id is not None:
+                raw_captures[scenario] = cap_id
+        if "assets" in operations:
+            stage("Sync assets")
+            indexed_assets = _sync_assets(root, config, catalog, adapter)
+        if has_replay:
+            stage("Capture playable replay and index posters")
+            replay_result = capture_replay(root, config, store, catalog, max_workers=cap_jobs)
+            snapshot_result, replay_items_count = _index_replay_posters(replay_result)
+
+    captures = {s: raw_captures[s] for s in scenarios if s in raw_captures}
+    errors = {s: raw_errors[s] for s in scenarios if s in raw_errors}
+    data: Dict[str, Any] = {"captures": captures, "failed_scenarios": errors}
+    if indexed_assets is not None:
+        data["indexed_assets"] = indexed_assets
+    if replay_result is not None and snapshot_result is not None:
+        data.update(build=replay_result["build"], journeys=len(replay_result["journeys"]),
+                    replay_views=replay_items_count, revision=snapshot_result["revision"])
 
     error = "Some scenarios failed to capture" if errors else None
     if "finish_refresh" in operations:
@@ -694,6 +780,8 @@ def create_parser() -> CLIParser:
 
     refresh = subparsers.add_parser("refresh", help="Recapture scenarios and replay, then sync visual evidence")
     refresh.add_argument("--json", action="store_true", help="Print the machine-readable result")
+    refresh.add_argument("-j", "--jobs", type=int, default=None, help="Maximum parallel captures (default: auto)")
+    refresh.add_argument("--only", nargs="+", metavar="TARGET", help="Refresh only specific scenario name(s) and/or 'replay'")
 
     # 2. snapshot
     p_snap = subparsers.add_parser("snapshot", help="Capture evidence from files or Playwright steps")
@@ -780,10 +868,10 @@ def create_parser() -> CLIParser:
     p_over.add_argument("capture", help="Capture ID")
     p_over.add_argument("--frames", type=int, default=8, help="Number of evenly spaced frames")
 
-    # framediff frame <capture> --at-ms <ms>
-    p_frm = subparsers.add_parser("frame", help=argparse.SUPPRESS, description="Extract a frame with its actual timestamp")
+    # framediff frame <capture> --at-ms <ms> [ms ...]
+    p_frm = subparsers.add_parser("frame", help=argparse.SUPPRESS, description="Extract one or more frames with their actual timestamps")
     p_frm.add_argument("capture", help="Capture ID")
-    p_frm.add_argument("--at-ms", type=float, required=True, help="Timestamp in milliseconds")
+    p_frm.add_argument("--at-ms", type=float, nargs="+", action="extend", required=True, help="Timestamp(s) in milliseconds")
 
     # framediff crop <frame> --rect <x,y,w,h>
     p_crop = subparsers.add_parser("crop", help=argparse.SUPPRESS, description="Detailed region linked to original frame")

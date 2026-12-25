@@ -17,9 +17,9 @@ def _signal_group(proc, sig):
             raise
 
 
-def run_managed(command, *, input=None, timeout=None, cwd=None, stderr=subprocess.PIPE):
+def run_managed(command, *, input=None, timeout=None, cwd=None, stderr=subprocess.PIPE, env=None):
     with subprocess.Popen(command, stdin=subprocess.PIPE if input is not None else None,
-                          stdout=subprocess.PIPE, stderr=stderr, text=True, cwd=cwd,
+                          stdout=subprocess.PIPE, stderr=stderr, text=True, cwd=cwd, env=env,
                           start_new_session=os.name == "posix") as proc:
         try:
             stdout, errors = proc.communicate(input, timeout=timeout)

@@ -244,6 +244,37 @@ def extract_frame_service(
         raise
 
 
+def extract_frames_service(
+    store: ArtifactStore,
+    catalog: Catalog,
+    capture_id: str,
+    at_ms_list: List[float],
+    caller: str = "cli",
+    parent_op_id: Optional[str] = None,
+) -> Tuple[List[Artifact], OperationRecord]:
+    """Extract multiple measured frames from one capture in a single batched FFmpeg pass."""
+    if not at_ms_list:
+        raise ValueError("At least one timestamp is required")
+    op_id = _record_operation(catalog, "extract_frame", caller, capture_id, {"at_ms": list(at_ms_list)}, parent_op_id)
+    try:
+        video = _capture_video(store, capture_id)
+        index = build_frame_index(video, store.base_dir / "frame-index")
+        selections = [select_frame(index, at_ms) for at_ms in at_ms_list]
+        catalog.update_operation_stage(op_id, "decoding_frame")
+        decoded = DerivationJob(store, catalog).frames([(capture_id, video, selection) for selection in selections])
+        artifacts = [artifact for artifact, _ in decoded]
+        operation = _finish_operation(
+            catalog, op_id, artifacts,
+            artifact_ids=[artifact.id for artifact in artifacts],
+            actual_pts_ms=[selection.actual_ms for selection in selections],
+            cached=[cached for _, cached in decoded],
+        )
+        return artifacts, operation
+    except Exception as exc:
+        catalog.record_operation_end(op_id, status="failed", error=str(exc))
+        raise
+
+
 def crop_service(
     store: ArtifactStore,
     catalog: Catalog,

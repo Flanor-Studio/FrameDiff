@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import json
 import logging
+import os
 from pathlib import Path
 import subprocess
+import sys
 from typing import Any, Dict, List, Optional
 
 from framediff.process import run_managed
@@ -60,9 +62,11 @@ class AdapterClient:
 
         cmd = self._resolve_command()
         payload = request.model_dump_json()
+        env = os.environ.copy()
+        env.setdefault("FRAMEDIFF_PYTHON", sys.executable)
 
         try:
-            res = run_managed(cmd, input=payload, cwd=str(self.project_dir), timeout=timeout)
+            res = run_managed(cmd, input=payload, cwd=str(self.project_dir), timeout=timeout, env=env)
         except subprocess.TimeoutExpired:
             return AdapterResponse(
                 ok=False,

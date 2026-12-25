@@ -7,6 +7,20 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-25
+
+### Added
+
+- Add `framediff refresh --only <target>...` to refresh selected scenarios and/or `replay` without re-capturing every target.
+- Add `framediff refresh -j/--jobs <N>` and adapter `max_parallel` and `scenario_priority` capability hints for concurrent refresh scheduling.
+- Support extracting multiple timestamps in one call with `framediff frame <capture> --at-ms <ms>...` and `extract_frames_service()`.
+
+### Changed
+
+- Parallelize `framediff refresh` across scenarios, replay journeys, asset sync, transition clip extraction, and Visual History poster indexing.
+- Speed up frame indexing with a packet-PTS fast path (with automatic frame-level fallback), cache FFmpeg version probes, and batch poster extraction per capture.
+- Expose `FRAMEDIFF_PYTHON` to adapter subprocesses and skip unused status recomputation during replay poster publishing.
+
 ## [0.6.3] - 2026-12-24
 
 ### Fixed

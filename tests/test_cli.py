@@ -229,6 +229,29 @@ def test_refresh_requires_a_capture_source(mock_project):
     assert "scenario list" in json.loads(result.stdout)["error"]
 
 
+def test_refresh_only_and_batched_frame_extraction(mock_project):
+    adapter = mock_project / "devtools/mock_adapter.py"
+    adapter.write_text(adapter.read_text().replace(
+        '"operations": ["capabilities",',
+        '"scenarios": ["city", "smoke"], "operations": ["capabilities",',
+    ))
+    result = run_gobs("refresh", "--only", "city", "-j", "2", cwd=mock_project)
+    assert result.returncode == 0, result.stdout
+    data = json.loads(result.stdout)["data"]
+    assert list(data["captures"]) == ["city"]
+
+    bad = run_gobs("refresh", "--only", "does_not_exist", cwd=mock_project)
+    assert bad.returncode == 1
+    assert "Unknown refresh target" in json.loads(bad.stdout)["error"]
+
+    cap_id = data["captures"]["city"]
+    batched = run_gobs("frame", cap_id, "--at-ms", "0", "100", cwd=mock_project)
+    assert batched.returncode == 0, batched.stdout
+    artifacts = json.loads(batched.stdout)["artifacts"]
+    assert len(artifacts) == 2
+    assert all(Path(a["path"]).is_file() for a in artifacts)
+
+
 def test_command_help_and_completion(mock_project):
     root = run_gobs("help", cwd=mock_project)
     assert root.returncode == 0 and "refresh" in root.stdout and "--install" in root.stdout

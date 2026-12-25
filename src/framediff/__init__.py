@@ -3,4 +3,4 @@
 A local Python package for game evidence capture, inspection, and comparison.
 """
 
-__version__ = "0.6.3"
+__version__ = "0.7.0"

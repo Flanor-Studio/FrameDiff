@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 import json
+import os
 import re
 
 from pydantic import BaseModel, ConfigDict, Field
@@ -11,7 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from framediff.adapters import AdapterClient
 from framediff.contracts import CaptureManifest
 from framediff.publication import publish_capture
-from framediff.service import extract_clip_service, extract_frame_service
+from framediff.service import extract_clip_service, extract_frame_service, extract_frames_service
 from framediff.store import _write_json_atomic
 
 REPLAY_LINK = "#/replay"
@@ -140,10 +142,11 @@ def _record(root, config, store, catalog, steps, name):
     return capture_id, manifest.build, video, views, inputs
 
 
-def _view(store, catalog, recording, index, key, view=None):
+def _view(store, catalog, recording, index, key, view=None, poster=None):
     capture_id, _, video, views, _ = recording
     time, observation = views[index]
-    poster, _ = extract_frame_service(store, catalog, capture_id, time)
+    if poster is None:
+        poster, _ = extract_frame_service(store, catalog, capture_id, time)
     return {
         **observation.model_dump(), "key": key, "label": view.label if view else observation.screen,
         "capture_id": capture_id, "capture_link": f"#/captures/{capture_id}?t={time}",
@@ -161,7 +164,11 @@ def explore(root, config, store, catalog, inputs):
     return view | {"inputs": inputs, "link": view["capture_link"]}
 
 
-def capture_replay(root, config, store, catalog, target=None):
+def record_journey(root, config, store, catalog, steps, name):
+    return _record(root, config, store, catalog, [step.model_dump(include={"input", "settle_ms"}) for step in steps], name)
+
+
+def capture_replay(root, config, store, catalog, target=None, *, recorded=None, max_workers=None):
     plan = load_plan(root / "replay.json")
     if target is not None:
         if target not in plan.views:
@@ -175,11 +182,44 @@ def capture_replay(root, config, store, catalog, target=None):
     else:
         journeys = plan.journeys
 
+    workers = max_workers if max_workers is not None else min(max(4, os.cpu_count() or 4), 16)
+    workers = max(1, workers)
+
+    if recorded is not None:
+        recordings = {name: recorded[name].result() for name in journeys}
+    elif len(journeys) > 1 and workers > 1:
+        with ThreadPoolExecutor(max_workers=min(workers, len(journeys))) as pool:
+            futures = {
+                name: pool.submit(record_journey, root, config, store, catalog, steps, name)
+                for name, steps in journeys.items()
+            }
+            recordings = {}
+            first_error = None
+            for name in journeys:
+                try:
+                    recordings[name] = futures[name].result()
+                except BaseException as exc:
+                    if first_error is None:
+                        first_error = exc
+            if first_error is not None:
+                raise first_error
+    else:
+        recordings = {
+            name: record_journey(root, config, store, catalog, steps, name)
+            for name, steps in journeys.items()
+        }
+
     captured = {}
     runs = []
     builds = set()
+    # Validate all observations first in declared journey order and collect batch poster & clip requests.
+    poster_requests = {}  # capture_id -> list[(key, index, time_ms, recording)]
+    clip_jobs = []        # list[(source_key, input_id, label, target_key, rect, capture_id, from_ms, to_ms)]
+    seen_actions = set()  # (source_key, input_id)
+    claimed_views = set()
+
     for name, steps in journeys.items():
-        recording = _record(root, config, store, catalog, [step.model_dump(include={"input", "settle_ms"}) for step in steps], name)
+        recording = recordings[name]
         capture_id, build, _, observations, inputs = recording
         builds.add(build)
         runs.append({"key": name, "link": f"#/captures/{capture_id}", "capture_id": capture_id})
@@ -193,27 +233,80 @@ def capture_replay(root, config, store, catalog, target=None):
                 actual = observation.state.get(field)
                 if field not in observation.state or type(actual) is not type(value) or actual != value:
                     raise ValueError(f"{name}/{key}: expected {field}={value!r}, observed {actual!r}")
-            if target is None and key not in captured:
-                captured[key] = _view(store, catalog, recording, index, key, expected)
+            if target is None and key not in claimed_views:
+                claimed_views.add(key)
+                poster_requests.setdefault(capture_id, []).append((key, index, observations[index][0], recording))
         if target is not None:
             view = _view(store, catalog, recording, len(steps), target, plan.views[target])
             return view | {"link": view["capture_link"]}
+
+    # Validate controls once we know which recording owns each view's canonical controls.
+    canonical_obs = {}
+    for entries in poster_requests.values():
+        for key, index, _, recording in entries:
+            canonical_obs[key] = recording[3][index][1]
+
+    for name, steps in journeys.items():
+        recording = recordings[name]
+        capture_id, _, _, observations, inputs = recording
+        keys = [plan.start, *(step.target for step in steps)]
         for index, step in enumerate(steps):
-            source = captured[keys[index]]
-            if any(action["input"] == step.input for action in source["actions"]):
+            source_key = keys[index]
+            if (source_key, step.input) in seen_actions:
                 continue
-            control = next((control for control in observations[index][1].controls if control.id == step.input), None)
+            seen_actions.add((source_key, step.input))
+            control = next((c for c in observations[index][1].controls if c.id == step.input), None)
             if control is not None:
-                poster_control = next((item for item in source["controls"] if item["id"] == step.input), None)
-                if poster_control is None or poster_control["rect"] != control.rect:
-                    raise ValueError(f"{name}/{source['key']}: {step.input!r} is in a different place. Give different layouts separate view IDs.")
-            clip, _ = extract_clip_service(store, catalog, capture_id, inputs[index], observations[index + 1][0])
-            source["actions"].append({
-                "input": step.input, "label": step.label or (control.label if control else None) or step.input,
-                "target": step.target, "clip": clip.id, "rect": control.rect if control else None,
-            })
+                poster_control = next((c for c in canonical_obs[source_key].controls if c.id == step.input), None)
+                if poster_control is None or poster_control.rect != control.rect:
+                    raise ValueError(f"{name}/{source_key}: {step.input!r} is in a different place. Give different layouts separate view IDs.")
+            clip_jobs.append((
+                source_key,
+                step.input,
+                step.label or (control.label if control else None) or step.input,
+                step.target,
+                control.rect if control else None,
+                capture_id,
+                inputs[index],
+                observations[index + 1][0],
+            ))
+
     if len(builds) != 1:
         raise ValueError("Game build changed while recording the replay. Run the capture again.")
+
+    # Batch-extract posters per capture and extract transition clips concurrently.
+    poster_artifacts = {}
+    clip_artifacts = {}
+    with ThreadPoolExecutor(max_workers=min(max(workers, 1), max(1, len(poster_requests) + len(clip_jobs)))) as pool:
+        poster_futs = {
+            capture_id: pool.submit(
+                extract_frames_service, store, catalog, capture_id, [t for _, _, t, _ in entries]
+            )
+            for capture_id, entries in poster_requests.items()
+        }
+        clip_futs = {
+            idx: pool.submit(extract_clip_service, store, catalog, cap_id, start_ms, end_ms)
+            for idx, (_, _, _, _, _, cap_id, start_ms, end_ms) in enumerate(clip_jobs)
+        }
+        for capture_id, entries in poster_requests.items():
+            arts, _ = poster_futs[capture_id].result()
+            for (key, index, _, recording), art in zip(entries, arts):
+                poster_artifacts[key] = (recording, index, art)
+        for idx in range(len(clip_jobs)):
+            clip_artifacts[idx] = clip_futs[idx].result()[0]
+
+    for entries in poster_requests.values():
+        for key, _, _, _ in entries:
+            recording, index, art = poster_artifacts[key]
+            captured[key] = _view(store, catalog, recording, index, key, plan.views[key], poster=art)
+
+    for idx, (source_key, input_id, label, target_key, rect, _, _, _) in enumerate(clip_jobs):
+        clip = clip_artifacts[idx]
+        captured[source_key]["actions"].append({
+            "input": input_id, "label": label,
+            "target": target_key, "clip": clip.id, "rect": rect,
+        })
+
     replay = {
         "schema_version": 1, "start": plan.start, "build": builds.pop(),
         "link": REPLAY_LINK, "views": captured, "journeys": runs,

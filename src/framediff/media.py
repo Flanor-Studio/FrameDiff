@@ -48,11 +48,19 @@ def compute_file_hash(path: Path | str) -> str:
     return hasher.hexdigest()
 
 
+_DECODER_VERSION_CACHE: Dict[str, str] = {}
+_DECODER_VERSION_LOCK = Lock()
+
+
 def get_decoder_version(timeout: float = 10.0) -> str:
     """Return the FFmpeg decoder version string."""
     ffmpeg_path = shutil.which("ffmpeg")
     if not ffmpeg_path:
         return "ffmpeg-unknown"
+    with _DECODER_VERSION_LOCK:
+        cached = _DECODER_VERSION_CACHE.get(ffmpeg_path)
+    if cached is not None:
+        return cached
     try:
         res = subprocess.run(
             [ffmpeg_path, "-version"],
@@ -62,7 +70,10 @@ def get_decoder_version(timeout: float = 10.0) -> str:
             timeout=timeout,
         )
         if res.returncode == 0 and res.stdout:
-            return res.stdout.splitlines()[0].strip()
+            version = res.stdout.splitlines()[0].strip()
+            with _DECODER_VERSION_LOCK:
+                _DECODER_VERSION_CACHE[ffmpeg_path] = version
+            return version
     except Exception as e:
         logger.warning("Failed to get ffmpeg version: %s", e)
     return "ffmpeg-unknown"
@@ -299,52 +310,82 @@ def build_frame_index(
     if not ffprobe_path:
         raise RuntimeError("ffprobe not found on system PATH")
 
-    cmd = [
-        ffprobe_path, "-v", "error", "-select_streams", "v:0",
-        "-show_entries", "stream=time_base:frame=pts,pkt_pts,best_effort_timestamp",
-        "-of", "compact", str(video_path),
-    ]
-    timestamps = array("q")
-    time_base = None
-    with TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors:
-        with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
-                              errors="replace") as proc:
-            timed_out = Event()
+    def _probe_timestamps(*, packet_only: bool) -> tuple[str | None, array | None]:
+        entries = (
+            "stream=time_base:packet=pts,flags"
+            if packet_only
+            else "stream=time_base:frame=pts,pkt_pts,best_effort_timestamp"
+        )
+        cmd = [
+            ffprobe_path, "-v", "error", "-select_streams", "v:0",
+            "-show_entries", entries, "-of", "compact", str(video_path),
+        ]
+        found = array("q")
+        tb_str = None
+        fallback = False
+        with TemporaryFile(mode="w+t", encoding="utf-8", errors="replace") as errors:
+            with subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=errors, text=True, encoding="utf-8",
+                                  errors="replace") as proc:
+                timed_out = Event()
 
-            def kill_on_timeout():
-                if proc.poll() is None:
-                    timed_out.set()
+                def kill_on_timeout():
+                    if proc.poll() is None:
+                        timed_out.set()
+                        proc.kill()
+
+                timer = Timer(timeout, kill_on_timeout)
+                timer.start()
+                try:
+                    for line in proc.stdout:
+                        section, _, fields = line.strip().partition("|")
+                        if section == "stream":
+                            for field in fields.split("|"):
+                                if field.startswith("time_base="):
+                                    tb_str = field.split("=", 1)[1]
+                        elif packet_only and section == "packet":
+                            pts = None
+                            flags = ""
+                            for field in fields.split("|"):
+                                if field.startswith("pts="):
+                                    pts = field.split("=", 1)[1]
+                                elif field.startswith("flags="):
+                                    flags = field.split("=", 1)[1]
+                            if pts in (None, "", "N/A") or "D" in flags or "C" in flags:
+                                fallback = True
+                                continue
+                            found.append(int(pts))
+                        elif not packet_only and section == "frame":
+                            values = dict(field.split("=", 1) for field in fields.split("|") if "=" in field)
+                            pts = next((values[key] for key in ("pts", "best_effort_timestamp", "pkt_pts")
+                                        if values.get(key) not in (None, "N/A")), None)
+                            if pts is None:
+                                raise RuntimeError(f"Frame {len(found)} has no valid PTS in {video_path}")
+                            found.append(int(pts))
+                    result = proc.wait()
+                except BaseException:
                     proc.kill()
+                    raise
+                finally:
+                    timer.cancel()
+                    timer.join()
+            if timed_out.is_set():
+                raise TimeoutError(f"ffprobe frame indexing timed out after {timeout}s: {video_path}")
+            if result:
+                errors.seek(0, os.SEEK_END)
+                errors.seek(max(0, errors.tell() - 4096))
+                raise RuntimeError(f"ffprobe frame indexing failed ({result}): {errors.read().strip()}")
+        if packet_only:
+            if fallback or not found or not tb_str:
+                return tb_str, None
+            ordered = sorted(found)
+            if any(ordered[i] == ordered[i - 1] for i in range(1, len(ordered))):
+                return tb_str, None
+            return tb_str, array("q", ordered)
+        return tb_str, found
 
-            timer = Timer(timeout, kill_on_timeout)
-            timer.start()
-            try:
-                for line in proc.stdout:
-                    section, _, fields = line.strip().partition("|")
-                    if section not in ("stream", "frame"):
-                        continue
-                    values = dict(field.split("=", 1) for field in fields.split("|") if "=" in field)
-                    if section == "stream":
-                        time_base = values.get("time_base")
-                    else:
-                        pts = next((values[key] for key in ("pts", "best_effort_timestamp", "pkt_pts")
-                                    if values.get(key) not in (None, "N/A")), None)
-                        if pts is None:
-                            raise RuntimeError(f"Frame {len(timestamps)} has no valid PTS in {video_path}")
-                        timestamps.append(int(pts))
-                result = proc.wait()
-            except BaseException:
-                proc.kill()
-                raise
-            finally:
-                timer.cancel()
-                timer.join()
-        if timed_out.is_set():
-            raise TimeoutError(f"ffprobe frame indexing timed out after {timeout}s: {video_path}")
-        if result:
-            errors.seek(0, os.SEEK_END)
-            errors.seek(max(0, errors.tell() - 4096))
-            raise RuntimeError(f"ffprobe frame indexing failed ({result}): {errors.read().strip()}")
+    time_base, timestamps = _probe_timestamps(packet_only=True)
+    if timestamps is None:
+        time_base, timestamps = _probe_timestamps(packet_only=False)
 
     if not timestamps:
         raise RuntimeError(f"No video frames found in {video_path}")
@@ -731,7 +772,7 @@ def _extract_interval(video_path, output_path, from_ms, to_ms, timeout, *, audio
     else:
         from .history_media import passthrough_flags
         options = ["-map", "0:v:0", "-map", "0:a:0?", "-vf", "pad=ceil(iw/2)*2:ceil(ih/2)*2",
-                   "-c:v", "libx264", "-pix_fmt", "yuv420p", "-c:a", "aac", *passthrough_flags()]
+                   "-c:v", "libx264", "-preset", "veryfast", "-pix_fmt", "yuv420p", "-c:a", "aac", *passthrough_flags()]
 
     with TemporaryDirectory(dir=output_path.parent, prefix=".media-") as temp:
         staged = Path(temp) / ("output" + output_path.suffix)
